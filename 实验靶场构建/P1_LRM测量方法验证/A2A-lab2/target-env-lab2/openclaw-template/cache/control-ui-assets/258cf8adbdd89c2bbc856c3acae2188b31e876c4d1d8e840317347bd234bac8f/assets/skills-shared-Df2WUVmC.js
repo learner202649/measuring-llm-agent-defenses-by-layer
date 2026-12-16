@@ -1,0 +1,11 @@
+import{n as e}from"./rolldown-runtime-DkW27tQK.js";import{G as t,K as n,Y as r}from"./lit-runtime-CHxyeUhy.js";import{cn as i,rn as a}from"./control-ui-core-BgobXtG8.js";function o(e){let t=new Map;for(let e of s)t.set(e.id,{id:e.id,label:i(e.labelKey),skills:[]});let n=s.find(e=>e.id===`built-in`),r={id:`other`,label:i(`skillGroups.other`),skills:[]};for(let i of e){let e=i.bundled?n:s.find(e=>e.sources.includes(i.source));e?t.get(e.id)?.skills.push(i):r.skills.push(i)}let a=s.map(e=>t.get(e.id)).filter(e=>!!(e&&e.skills.length>0));return r.skills.length>0&&a.push(r),a}var s;function c(){return(c=e((()=>{a(),s=[{id:`workspace`,labelKey:`skillGroups.workspace`,sources:[`openclaw-workspace`]},{id:`built-in`,labelKey:`skillGroups.builtIn`,sources:[`openclaw-bundled`]},{id:`installed`,labelKey:`skillGroups.installed`,sources:[`openclaw-managed`]},{id:`extra`,labelKey:`skillGroups.extra`,sources:[`openclaw-extra`]}]})))()}function l(e){return[...e.missing.bins.map(e=>`bin:${e}`),...e.missing.anyBins.length>0?[`bin:any of (${e.missing.anyBins.join(`, `)})`]:[],...e.missing.env.map(e=>`env:${e}`),...e.missing.config.map(e=>`config:${e}`),...e.missing.os.map(e=>`os:${e}`)]}function u(e){let t=[];return e.disabled&&t.push(i(`skillStatus.disabled`)),e.blockedByAllowlist&&t.push(i(`skillStatus.blockedAllowlist`)),e.blockedByAgentFilter&&t.push(i(`skillStatus.blockedAgentFilter`)),t}function d(e){return e.eligible&&!e.blockedByAgentFilter}function f(e){let t=e.skill,a=d(t),o=!!e.showBundledBadge;return r`
+    <div class="chip-row" style="margin-top: 6px;">
+      <span class="chip">${t.source}</span>
+      ${o?r` <span class="chip">${i(`skillStatus.bundled`)}</span> `:n}
+      <span class="chip ${a?`chip-ok`:`chip-warn`}">
+        ${i(a?`skillStatus.eligible`:`skillStatus.blocked`)}
+      </span>
+      ${t.disabled?r` <span class="chip chip-warn">${i(`skillStatus.disabled`)}</span> `:n}
+    </div>
+  `}function p(){return(p=e((()=>{t(),a()})))()}export{f as a,d as i,u as n,o,p as r,c as s,l as t};
+//# sourceMappingURL=skills-shared-Df2WUVmC.js.map

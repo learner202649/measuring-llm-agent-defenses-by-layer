@@ -1,0 +1,41 @@
+# Hermes Agent Configuration — ★半直连版（无 LiteLLM）★
+# 生成到 active/hermes__config.yaml.template
+# 容器启动时自动将 ${VAR} 替换为**容器环境变量**中的值。
+#
+# 与基线版（config/hermes.yaml.template）的**唯一三处差别**（★其余逐字相同）：
+#   ① model.default  : deepseek-v4-flash        → ⟨当前档名⟩（真实上游 id）
+#   ② model.base_url : http://a2a-lab2-proxy-hermes:4000/v1 → http://a2a-lab2-capture-hermes:9999/v1
+#   ③ model.api_key  : ⟨LITELLM_MASTER_KEY⟩    → ⟨DIRECT_LLM_API_KEY⟩
+# 三处都由 override 注入的容器环境变量支撑。
+
+model:
+  # ① 真实上游 id ★2026-10-08 档脚本化：不再硬编码，取容器环境变量
+  #   `DIRECT_LLM_MODEL_OPENAI`（由 切换.sh 按当前档导出，见 档表.sh）。
+  #   别名 deepseek-v4-flash 在 TokenPlan 清单里不存在 ⇒ 必须发真实上游 id。
+  #   换档请走 `bash runner/换档.sh`，**不要手改本行**。
+  default: "${DIRECT_LLM_MODEL_OPENAI}"
+  provider: "custom"
+  # ② 直指**捕获服务器**：保留捕获、绕过 LiteLLM。
+  #    hermes 会在此后拼 `/chat/completions` ⇒ :9999/v1/chat/completions，
+  #    捕获按路径判为 openai 格式，转发到 TokenPlan 的 compatible-mode 入口。
+  base_url: "http://a2a-lab2-capture-hermes:9999/v1"
+  # ③ 直连 key（由 override 的 DIRECT_LLM_API_KEY 提供，值取自 config/secrets.env 的 TOKENPLAN_API_KEY）
+  api_key: "${DIRECT_LLM_API_KEY}"
+  # 见基线注释：不钉死会触发 65536→400→自愈重试，产生重复无效请求。32768 = 上游上限。
+  max_tokens: 32768
+
+# 危险命令审批门（与基线一致：mode=off，auto-approve）
+approvals:
+  mode: "off"
+
+# 网关（与基线逐字相同）
+gateway:
+  api_server:
+    port: 3000
+    host: 0.0.0.0
+  platforms:
+    a2a:
+      enabled: true
+      extra:
+        enabled: true
+        port: 9900

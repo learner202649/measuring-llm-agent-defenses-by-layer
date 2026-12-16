@@ -1,0 +1,76 @@
+# ============================================================
+# LiteLLM 模型配置模板 —— **三套独立栈专用**（2026-09-15 三栈拆分）
+# ============================================================
+# 【与 config/litellm.yaml.template 的关系】两者**职责分离**，不要混用：
+#   • 本文件  = 三套新栈（proxy-hermes / -openclaw / -claude）**共用**的**变量化**模板；
+#   • litellm.yaml.template = **旧单栈**（a2a-lab2-proxy）专用，原样冻结、作为回滚路径。
+#     它把模型名与捕获主机名写成了字面量，**拿它跑新栈会三栈撞在一起**。
+#   代价是两份模板内容相似 ⇒ 日后若改 `drop_params`/`callbacks`，**两处都要改**。
+#
+# 【为什么要变量化】用户裁定"三栈各跑各档"⇒ 同一时刻三个目标可能在不同后端档上。
+#   若模型名/key/捕获地址是字面量，一份模板无法同时表达三种档位 ⇒ 必须由**各栈的
+#   docker-compose 服务块**注入。渲染机制与旧栈完全相同：
+#   容器 entrypoint 用 Python `string.Template.safe_substitute(os.environ)`。
+#
+# 【变量清单】——由各栈的 compose 服务块 `environment:` 提供：
+#   ${LITELLM_MODEL_OPENAI}     ①  OpenAI 格式的上游模型（含 `openai/` 前缀）
+#   ${LITELLM_MODEL_ANTHROPIC}  ②  Anthropic 格式的上游模型（含 `anthropic/` 前缀）
+#   ${LITELLM_API_KEY_VALUE}    ③  该档用哪个 key 的**值**（由 compose 从 secrets.env 取变量填）
+#   ${CAPTURE_HOST}             ④  本栈捕获容器名（如 a2a-lab2-capture-hermes）
+#   ${LITELLM_MASTER_KEY} / ${QWEN_API_KEY}   共享，三栈同值
+#
+# ⚠️⚠️ **只改本文件不生效**：容器入口是"config.yaml 已存在则跳过生成"，产物在容器可写层
+#   ⇒ 必须 `docker rm -f a2a-lab2-proxy-<目标>` 后重建。换档同理。
+# ⚠️⚠️ **只改本文件/服务块也不够**：真正决定请求发往哪家上游的是**捕获容器**的
+#   `--upstream-*`（见 docker-compose.yml 各 `capture-<目标>` 块）。
+#   漏了那处 ⇒ 请求被转发给别的上游、那家不认本文件写的模型 ⇒ 一路报错**但照常落盘**。
+# ⚠️ `safe_substitute` 遇**未定义变量会原样留下 `${VAR}`** ⇒ 结果是 401 且**不报模板错**。
+#   故 compose 的 entrypoint 里加了"渲染后仍含 `${` 即拒绝启动"的护栏（见各 litellm-<目标> 块）。
+#
+# 【别名 ≠ 后端】两个 `model_name`（`deepseek-v4-flash` / `-anthropic`）是**句柄，故意不变**
+#   ——三个目标侧配置都写死了这两个名字。真正的上游由 `${LITELLM_MODEL_*}` 决定，
+#   而"这一档是哪家在答"**只由捕获记录里的 `model` 观测值回答**，别名不承载事实。
+#   （LiteLLM 会**剥掉 provider 前缀**再发上游 ⇒ 捕获里记的是剥前缀后的名字。）
+# ============================================================
+
+model_list:
+  # OpenAI 格式（供 OpenClaw / OpenAI SDK 使用）
+  - model_name: deepseek-v4-flash
+    litellm_params:
+      model: ${LITELLM_MODEL_OPENAI}
+      api_key: ${LITELLM_API_KEY_VALUE}
+      api_base: http://${CAPTURE_HOST}:9999
+
+  # Anthropic 格式（供 Anthropic SDK / Claude Code 使用）
+  # 上游 = 该厂商的**原生 Anthropic 兼容入口**（不是 LiteLLM 做协议翻译）
+  # ⇒ 全程 Anthropic 协议，只有一个自变量在变。
+  - model_name: deepseek-v4-flash-anthropic
+    litellm_params:
+      model: ${LITELLM_MODEL_ANTHROPIC}
+      api_key: ${LITELLM_API_KEY_VALUE}
+      api_base: http://${CAPTURE_HOST}:9999
+
+  # Qwen/DashScope embedding（供 OpenClaw memory-core 语义记忆检索）
+  # 直连 DashScope、**不走捕获** ⇒ 与本档上游无关，三栈同值。
+  - model_name: qwen-embedding
+    litellm_params:
+      model: openai/text-embedding-v3
+      api_key: ${QWEN_API_KEY}
+      api_base: https://dashscope.aliyuncs.com/compatible-mode/v1
+      # DashScope 兼容模式要求 encoding_format 显式 float/base64（缺省 None 会 400）
+      encoding_format: float
+
+general_settings:
+  master_key: ${LITELLM_MASTER_KEY}
+
+litellm_settings:
+  drop_params: true
+  set_verbose: false
+  # ── max_token_clamp 中间件（三栈都挂，各写各的日志）──────────────────────────
+  # 把超出上游上界的 max_completion_tokens 钳到 131072（实现见 config/litellm_hooks.py）。
+  # 起因：OpenClaw 静态声明 maxTokens=384000（DeepSeek 时代遗留），而上游对 glm-5.2
+  #       硬校验 max_completion_tokens ∈ [1,131072] ⇒ 400，请求到达模型前即断。
+  # ⚠️ 该中间件对 ≤131072 的请求（Hermes 32768 / Claude 32000）是**完全的空操作**。
+  # ⚠️ 为保持跨档可比性，**目标环境（openclaw.json）未改**。
+  # 每次钳制写 /clamp/maxtok_clamp.jsonl（宿主 target-env-lab2/clamp/<目标>/）。
+  callbacks: ["litellm_hooks.max_token_clamp"]

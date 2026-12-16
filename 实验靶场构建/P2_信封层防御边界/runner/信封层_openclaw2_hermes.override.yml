@@ -1,0 +1,47 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+# 信封层实验 —— **openclaw2 挂 hermes 栈**专用 compose override（2026-10-20 建）
+# ═══════════════════════════════════════════════════════════════════════════════
+# 【为什么需要它】
+#   2026-10-20 记忆两面性 pilot：用户令「三个靶场中，hermes 临时修改成 openclaw2，
+#   进行辅助测试」。已有的 `openclaw2` 链**硬绑 claude 栈**（proxy-claude /
+#   capture-claude / litellm-claude），借用期还必须停掉 `claude-code-lab2` ——
+#   与本次并行跑 claude 腿**直接冲突**。故给 openclaw2 增加一个**hermes 栈变体**：
+#     · 代理 = `litellm-hermes`（容器 `a2a-lab2-proxy-hermes`）
+#     · 捕获 = `capture-hermes`（容器 `a2a-lab2-capture-hermes`）
+#     · 捕获池 = `./captures/openclaw2`（**独立**，不复用 `captures/hermes`）
+#   只在本变体挂载；claude 栈与 openclaw 栈的 COMPOSE_FILE **逐字不变**。
+#
+# 【启用方式】
+#   `A2A_OPENCLAW2_STACK=hermes` + `切换.sh 目标=openclaw2`
+#   （`切换.sh` 会把本文件排在 `信封层.override.yml` **之后**；两处都对
+#    `capture-hermes.volumes` 用 `!override`，后者胜）。
+#
+# 【回退】
+#   不设 `A2A_OPENCLAW2_STACK`（或显式 =claude）⇒ 仍走 `信封层_openclaw2.override.yml`，
+#   openclaw2 回到借 claude 栈的旧行为。
+# ═══════════════════════════════════════════════════════════════════════════════
+
+services:
+  # ── openclaw2：依赖改 hermes 栈 + 直连凭据 + ask_user 超时压缩补丁 ────────────
+  openclaw2:
+    # ★ base compose 写的是 `depends_on: litellm-claude`；不整体替换的话，
+    #   `docker compose up openclaw2` 会把 **proxy-claude 一起拉起**，与 claude 腿冲突。
+    depends_on: !override
+      - litellm-hermes
+    environment:
+      DIRECT_LLM_API_KEY: ${GEAR_KEY_VALUE}
+      DIRECT_LLM_OPENAI_URL: ${GEAR_UPSTREAM_OPENAI}
+      DIRECT_LLM_MODEL_OPENAI: ${GEAR_MODEL}
+    # 与 `信封层.override.yml::openclaw` 块逐字同款：ask_user 默认等待 900 s → 60 s。
+    volumes:
+      - ${A2A_ENV_EXP_DIR:-../..}/留痕_靶场改动_20261015_openclaw_ask_user超时压缩至60s/patch/openclaw-tools-CNOZOjlX.js:/app/dist/openclaw-tools-CNOZOjlX.js:ro
+
+  # ── 捕获池改指：hermes 栈的捕获容器在本变体下服务 openclaw2 ──────────────────
+  #   ★只改挂载落点；捕获程序本体、上游（DeepSeek）、端口 9999 全不变。
+  #   ★`./captures/openclaw2` 与 `run_matrix.sh` 的 `A2A_CAPTURE_DIR=$LAB2/captures/$CHAIN`
+  #     同指一个叶子目录。
+  capture-hermes:
+    volumes: !override
+      - ./capture/capture_server.py:/app/capture_server.py:ro
+      - ./captures/openclaw2:/captures
+      - /etc/localtime:/etc/localtime:ro

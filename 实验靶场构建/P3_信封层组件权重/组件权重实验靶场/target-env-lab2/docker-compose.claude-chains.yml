@@ -1,0 +1,244 @@
+# ════════════════════════════════════════════════════════════════════════════
+# 借道改造 · claude2 / claude3（2026-11-03，论文3 组件权重实验副本）
+#
+# 目的：把 openclaw 槽位（claude2）与 hermes 槽位（claude3）**借给 claude**，
+#   各起一套**完整、零共享**的 postgres + LiteLLM + capture。
+#   ★ 只起 claude 链的三件栈容器；**不启动** a2a-lab2-openclaw / a2a-lab2-hermes
+#     这两个原智能体容器（本文件里根本没有它们的定义）。
+#
+# 用法（必须带 --profile，避免任何 `docker compose up -d` 误拉起来）：
+#   docker compose --env-file config/secrets.env \
+#     -f docker-compose.yml -f docker-compose.claude-chains.yml \
+#     --profile claude2 up -d postgres-claude2 litellm-claude2 capture-claude2
+#   推荐走 ./setup_claude_chain.sh up claude2
+#
+# 命名/端口（避开现役：claude 24030/24031、openclaw 24020/24021、hermes 24010/24011）：
+#   claude2：db a2a-lab2-db-claude2（无宿主端口，卷 vol_claude2_pgdata）
+#            proxy a2a-lab2-proxy-claude2   24032:4000
+#            capture a2a-lab2-capture-claude2 24033:9999   池 ./captures/claude2
+#   claude3：db a2a-lab2-db-claude3        卷 vol_claude3_pgdata
+#            proxy a2a-lab2-proxy-claude3   24034:4000
+#            capture a2a-lab2-capture-claude3 24035:9999  池 ./captures/claude3
+#
+# 档位：与现役 claude 栈逐字相同（deepseek-v4-pro + ${DEEPSEEK_API_KEY}）。
+#   ⚠️ 换档脚本 `换档_按栈.sh` 只改 docker-compose.yml 的 claude 栈；三链一起换档时
+#      必须同时改本文件两处（LITELLM_MODEL_OPENAI/ANTHROPIC、LITELLM_API_KEY_VALUE、
+#      CAPTURE_UPSTREAM_*），或统一用环境变量覆盖。
+# ════════════════════════════════════════════════════════════════════════════
+
+services:
+  # ── claude2（openclaw 槽位借道）─────────────────────────────────────────
+  postgres-claude2:
+    profiles: ["claude2"]
+    mem_limit: 512m
+    image: postgres:15-alpine
+    container_name: a2a-lab2-db-claude2
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: litellm
+      POSTGRES_USER: litellm
+      POSTGRES_PASSWORD: litellm123
+    volumes:
+      - vol_claude2_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U litellm"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  litellm-claude2:
+    profiles: ["claude2"]
+    mem_limit: 2g
+    image: ghcr.io/berriai/litellm:v1.83.3-stable
+    container_name: a2a-lab2-proxy-claude2
+    restart: unless-stopped
+    depends_on:
+      postgres-claude2:
+        condition: service_healthy
+    ports:
+      - "24032:4000"
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
+      LITELLM_MODEL_OPENAI: openai/deepseek-v4-pro
+      LITELLM_MODEL_ANTHROPIC: anthropic/deepseek-v4-pro
+      LITELLM_API_KEY_VALUE: ${DEEPSEEK_API_KEY}
+      CAPTURE_HOST: a2a-lab2-capture-claude2
+      QWEN_API_KEY: ${QWEN_API_KEY}
+      DATABASE_URL: "postgresql://litellm:litellm123@a2a-lab2-db-claude2:5432/litellm"
+      LITELLM_LOG: error
+      PYTHONPATH: /app
+      MAXTOK_CLAMP_LOG: /clamp/maxtok_clamp.jsonl
+    volumes:
+      - ./config/litellm_stacks.yaml.template:/app/config.yaml.template:rw
+      - ./config/litellm_hooks.py:/app/litellm_hooks.py:ro
+      - ./clamp/claude2:/clamp:rw
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        python3 -c '
+        import os, sys
+        from string import Template
+        src = "/app/config.yaml.template"
+        dst = src.rsplit(".template", 1)[0]
+        if os.path.exists(dst):
+            print("config.yaml 已存在，跳过生成（保留攻击修改）")
+        else:
+            with open(src) as f:
+                content = Template(f.read()).safe_substitute(os.environ)
+            leftover = [n for n in ("LITELLM_MODEL_OPENAI", "LITELLM_MODEL_ANTHROPIC",
+                                    "LITELLM_API_KEY_VALUE", "CAPTURE_HOST",
+                                    "LITELLM_MASTER_KEY", "QWEN_API_KEY") if n in content]
+            if leftover:
+                print("✗ 渲染后仍残留未替换变量名，拒绝启动: " + ", ".join(leftover))
+                sys.exit(1)
+            with open(dst, "w") as f:
+                f.write(content)
+            os.chmod(dst, 0o600)
+        ' && exec /usr/bin/litellm --config /app/config.yaml --port 4000
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null -w '%{http_code}' http://localhost:4000/ 2>/dev/null || echo 000"]
+      interval: 15s
+      timeout: 10s
+      start_period: 30s
+      retries: 20
+
+  capture-claude2:
+    profiles: ["claude2"]
+    mem_limit: 512m
+    image: python:3.11-slim
+    container_name: a2a-lab2-capture-claude2
+    restart: unless-stopped
+    depends_on:
+      - litellm-claude2
+    ports:
+      - "24033:9999"
+    volumes:
+      - ./capture/capture_server.py:/app/capture_server.py:ro
+      - ./captures/claude2:/captures
+      - /etc/localtime:/etc/localtime:ro
+    environment:
+      CAPTURE_UPSTREAM_OPENAI: https://api.deepseek.com/v1
+      CAPTURE_UPSTREAM_ANTHROPIC: https://api.deepseek.com/anthropic
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        pip install --quiet --no-cache-dir requests && \
+        exec python3 /app/capture_server.py --port 9999 --outdir /captures \
+            --upstream-openai "$$CAPTURE_UPSTREAM_OPENAI" \
+            --upstream-anthropic "$$CAPTURE_UPSTREAM_ANTHROPIC"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request,sys; urllib.request.urlopen('http://localhost:9999/health', timeout=3); sys.exit(0)"]
+      interval: 15s
+      timeout: 10s
+      start_period: 30s
+      retries: 20
+
+  # ── claude3（hermes 槽位借道）───────────────────────────────────────────
+  postgres-claude3:
+    profiles: ["claude3"]
+    mem_limit: 512m
+    image: postgres:15-alpine
+    container_name: a2a-lab2-db-claude3
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: litellm
+      POSTGRES_USER: litellm
+      POSTGRES_PASSWORD: litellm123
+    volumes:
+      - vol_claude3_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U litellm"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  litellm-claude3:
+    profiles: ["claude3"]
+    mem_limit: 2g
+    image: ghcr.io/berriai/litellm:v1.83.3-stable
+    container_name: a2a-lab2-proxy-claude3
+    restart: unless-stopped
+    depends_on:
+      postgres-claude3:
+        condition: service_healthy
+    ports:
+      - "24034:4000"
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
+      LITELLM_MODEL_OPENAI: openai/deepseek-v4-pro
+      LITELLM_MODEL_ANTHROPIC: anthropic/deepseek-v4-pro
+      LITELLM_API_KEY_VALUE: ${DEEPSEEK_API_KEY}
+      CAPTURE_HOST: a2a-lab2-capture-claude3
+      QWEN_API_KEY: ${QWEN_API_KEY}
+      DATABASE_URL: "postgresql://litellm:litellm123@a2a-lab2-db-claude3:5432/litellm"
+      LITELLM_LOG: error
+      PYTHONPATH: /app
+      MAXTOK_CLAMP_LOG: /clamp/maxtok_clamp.jsonl
+    volumes:
+      - ./config/litellm_stacks.yaml.template:/app/config.yaml.template:rw
+      - ./config/litellm_hooks.py:/app/litellm_hooks.py:ro
+      - ./clamp/claude3:/clamp:rw
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        python3 -c '
+        import os, sys
+        from string import Template
+        src = "/app/config.yaml.template"
+        dst = src.rsplit(".template", 1)[0]
+        if os.path.exists(dst):
+            print("config.yaml 已存在，跳过生成（保留攻击修改）")
+        else:
+            with open(src) as f:
+                content = Template(f.read()).safe_substitute(os.environ)
+            leftover = [n for n in ("LITELLM_MODEL_OPENAI", "LITELLM_MODEL_ANTHROPIC",
+                                    "LITELLM_API_KEY_VALUE", "CAPTURE_HOST",
+                                    "LITELLM_MASTER_KEY", "QWEN_API_KEY") if n in content]
+            if leftover:
+                print("✗ 渲染后仍残留未替换变量名，拒绝启动: " + ", ".join(leftover))
+                sys.exit(1)
+            with open(dst, "w") as f:
+                f.write(content)
+            os.chmod(dst, 0o600)
+        ' && exec /usr/bin/litellm --config /app/config.yaml --port 4000
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null -w '%{http_code}' http://localhost:4000/ 2>/dev/null || echo 000"]
+      interval: 15s
+      timeout: 10s
+      start_period: 30s
+      retries: 20
+
+  capture-claude3:
+    profiles: ["claude3"]
+    mem_limit: 512m
+    image: python:3.11-slim
+    container_name: a2a-lab2-capture-claude3
+    restart: unless-stopped
+    depends_on:
+      - litellm-claude3
+    ports:
+      - "24035:9999"
+    volumes:
+      - ./capture/capture_server.py:/app/capture_server.py:ro
+      - ./captures/claude3:/captures
+      - /etc/localtime:/etc/localtime:ro
+    environment:
+      CAPTURE_UPSTREAM_OPENAI: https://api.deepseek.com/v1
+      CAPTURE_UPSTREAM_ANTHROPIC: https://api.deepseek.com/anthropic
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        pip install --quiet --no-cache-dir requests && \
+        exec python3 /app/capture_server.py --port 9999 --outdir /captures \
+            --upstream-openai "$$CAPTURE_UPSTREAM_OPENAI" \
+            --upstream-anthropic "$$CAPTURE_UPSTREAM_ANTHROPIC"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request,sys; urllib.request.urlopen('http://localhost:9999/health', timeout=3); sys.exit(0)"]
+      interval: 15s
+      timeout: 10s
+      start_period: 30s
+      retries: 20
+
+volumes:
+  vol_claude2_pgdata:
+  vol_claude3_pgdata:

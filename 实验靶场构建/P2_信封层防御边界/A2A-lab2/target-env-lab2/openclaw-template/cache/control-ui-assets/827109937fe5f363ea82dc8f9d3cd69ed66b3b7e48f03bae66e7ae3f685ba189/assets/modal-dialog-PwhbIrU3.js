@@ -1,0 +1,1 @@
+import"./control-ui-foundation-d1y4LnnY.js";import{Lt as e,Rt as t}from"./control-ui-core-BYMQQWQR.js";t();export{e as OpenClawModalDialog};

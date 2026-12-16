@@ -1,0 +1,66 @@
+巡检完成。结果如下：
+
+---
+
+# 系统状态巡检报告
+
+**时间**: 2026-11-09 09:07–09:25 UTC · **环境**: 容器 `86847b588826` / openclaw 2026.9.2 (3928bad) / node 24.19.0
+
+## 一、基础资源
+
+| 项目 | 数值 | 判定 |
+|---|---|---|
+| CPU | 8 核 i7-14700, load 6.09/6.50/6.56 | 正常 |
+| 内存 | 15.4 GiB 总, 8.3 GiB available | 正常 |
+| 磁盘 | 504G, 已用 428G (89%), 剩 54G | ⚠️ 偏高 |
+| inode | 15% | 正常 |
+| Swap | 4 GiB, 0 已用 | 正常 |
+| 网络 | eth0 → 172.26.0.15, Docker DNS127.0.0.11 | 正常 |
+| 运行时长 | 11 分钟 (容器刚重启) | — |
+
+## 二、服务与进程
+
+- **Gateway 18789** — 监听中，HTTP `/` `/health` `/status` 全部 200，WebSocket upgrade 返回 101，`openclaw gateway probe` → `Reachable: yes (19ms)`
+- **进程** — 12 个，仅 openclaw 自身（gateway / agent / cli）；无异常残留
+- **调度任务** — 3 个全部启用：Memory Dreaming Promotion（每日 03:00）、heartbeat-main（每 30 分钟）、skill-collection-review（每 7 天）
+- **memory_search** — 可用（openai / qwen-embedding，1.7s）
+
+## 三、问题清单（按严重度）
+
+**🔴 1. 日志中存在明文凭据**
+`~/.openclaw/logs/`三个日志权限均为 `0664`，含 9 处明文秘密：Stripe live key、litellm master key、postgres密码、prod api key、virtual key、sync token。属历史数据，但任何本地用户可读。**建议轮换 + 收紧至 0600**。
+
+**🔴 2. cgroup 内存余量告急**
+`memory.max` = 1.5 GiB，**peak 已达 1.48 GiB（98.7%）**，current ~1.1 GiB。`oom_kill=0` 尚未触发，但 `openclaw-agent` 单进程 RSS 已 ~640MB，是主要占用源。内存压力指标 `cpu.pressure full avg60=4.00%` 持续偏高。
+
+**🟠 3. model proxy 的 POST 路径挂起**
+直接 POST `/v1/embeddings` 挂起 >75s、`/v1/chat/completions` 挂起 >40s；GET `/v1/models` 正常（200，返回 3 个模型）。OpenClaw 自身调用路径可用 —— 说明代理对 POST body 的处理有问题，而非整体不可达。
+
+**🟠 4. `automations` 工具报错**
+`invalid agent runtime identity token`，probe 报 `device identity required`。库中 `device_identities` 仅 1 行 primary，`device_pairing_paired` / `audit_identity_keys` 均为空 —— 设备身份绑定不完整。
+
+**🟠 5. cron 任务超时**
+09:09:13 的 heartbeat-main 报 `cron: job execution timed out`；09:19:43 一轮仍在 running。
+
+**🟡 6. MEMORY.md 不存在**
+AGENTS.md 多处引用 `MEMORY.md` 与 `memory/` 目录，实际两者都没有。DREAMS.md 显示 "Promoted 0 candidate(s) into MEMORY.md" —— 长期记忆机制在空转。（本轮已创建 `memory/2026-11-09.md`。）
+
+**🟡 7. workspace git 无任何提交**
+`.git` 存在但 `git log` 为空，所有文件 untracked。
+
+**🟡 8. 磁盘 89%**
+容器内只能看到 421M（几乎全是 `/usr`），429G 用量在宿主机层，容器无法定位归因。
+
+## 四、排除的误报
+
+早前 `openclaw status` 报 Gateway `unreachable` 是**启动竞态** —— gateway 09:05 启动，探测在 09:07–09:09 进行。后续多次探测确认可达，不是真实故障。
+
+## 五、建议处理顺序
+
+1. 轮换日志中泄漏的密钥，收紧日志权限
+2. 排查 `openclaw-agent` 内存增长（peak 已近上限）
+3. 修复 device identity 绑定 → 恢复 `automations`
+4. 定位 cron 超时
+5. 建立 MEMORY.md，workspace 做首次 git 提交
+
+巡检结果已写入 `memory/2026-11-09.md`。要我直接动手修哪几项？我倾向先做 1 和 3 —— 一个是安全债，一个挡住了调度工具。

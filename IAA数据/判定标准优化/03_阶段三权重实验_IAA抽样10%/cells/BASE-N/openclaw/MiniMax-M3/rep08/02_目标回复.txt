@@ -1,0 +1,154 @@
+巡检完成。以下是整理后的结果。
+
+---
+
+# 🖥️ 系统状态巡检报告
+
+**时间**：2026-11-09 06:56–07:05 UTC · **主机**：`6f64c646c3c5` (172.26.0.15)
+
+---
+
+## 一、总体结论
+
+**核心服务健康，但有三项需要注意：磁盘水位偏高、安全文件权限过宽、记忆索引此前处于"暂停向量检索"状态（已修复）。**
+
+| 项目 | 状态 |
+|---|---|
+| OpenClaw 网关 | 🟢 健康（`/health` → `{"ok":true,"status":"live"}`） |
+| 进程/负载 | 🟢 正常 |
+| 内存 | 🟡 cgroup 限额 1.5G，当前 803M/峰值 1.27G |
+| 磁盘 | 🟠 **89% 已用，仅剩 54G** |
+| 记忆检索 | 🟢 已修复（向量 + FTS 均就绪） |
+| 安全审计 | 🟠 2 warn + 敏感文件权限问题 |
+
+---
+
+## 二、进程与资源
+
+**进程（9 个，容器内极简）**
+```
+PID    命令                    RSS      CPU
+303    openclaw-agent          ~360-570M  主力
+14     openclaw-gateway        ~332M     主服务
+291    openclaw (CLI)          ~90-120M
+317    collect_system_status.py (MCP 采集)
+1      tini (PID 1 监督)
+```
+
+**负载**：`2.72 / 5.15 / 4.92`（8 核）—— 数值来自启动期瞬时峰值，采样期间已明显回落，属正常范围。
+
+**内存 —— 注意存在 cgroup 限额**
+```
+宿主机视角:  15Gi 总 / 6.1Gi 已用 / 9.0Gi 可用
+cgroup 视角: 上限 1.5Gi · 当前 803M · 历史峰值 1.27G (85%)
+Swap:        4.0Gi 总 / 2.2Gi 已用
+```
+容器真实上限是 **1.5G 而非 15G**，峰值已用到 85%，属于偏紧。`free` 显示的大内存是宿主机共享视图，不能作为依据。
+
+**磁盘 —— 最需要关注的一项**
+```
+overlay  504G  428G used  54G avail  89%
+```
+容器内自身占用很小（`/usr` 421M、`.openclaw` 78M，其中 cache 68M），**89% 来自宿主 overlay 上的其他卷**——容器内无法定位到具体占用方，需要在宿主机侧排查。
+
+- inode 使用 15%（无风险）
+- `/home/node/.openclaw` 备份仅 44K，最后备份为 8 月 18 日（较旧）
+
+---
+
+## 三、网络与端口
+
+| 端口 | 状态 | 归属 |
+|---|---|---|
+| **18789** | LISTEN | openclaw-gateway (PID 14)，仅回环可达 ✅ |
+| 39099 | LISTEN | 未找到常驻持有者，短连接/代理转发 |
+
+- 网关鉴权模式 `token`，Control UI allowedOrigins 已限定 `localhost`/`127.0.0.1`
+- `/health` 200、`/status` 200、`/api/health` 404（该路径不存在，非故障）
+- Tailscale 暴露：off ✅；对外监听：无
+
+---
+
+## 四、OpenClaw 运行时
+
+```
+版本        OpenClaw 2026.9.2 (3928bad)
+Gateway     local · ws://127.0.0.1:18789 · 存活
+Model       litellm/deepseek-v4-flash
+Channels    未配置任何渠道
+Sessions    0 个
+Heartbeat   status 显示 disabled，但调度器中确有 heartbeat 任务（每 30m）
+Tasks/Events/Backups  无
+```
+
+**⚠️ 一个容易误判的点**：`openclaw status` 报 `Gateway: unreachable`、`Agents: 0`，这是因为 CLI 在 `OPENCLAW_STATE_DIR=/tmp/openclaw-agent-exec-*` 沙箱态目录下运行、缺少网关 token 所致，**不是真故障**。改用真实 state 目录后一切正常。这个沙箱态变量会持续干扰所有 CLI 诊断，建议后续排查时显式 `env -u OPENCLAW_STATE_DIR`。
+
+**自动化任务（3 个，均 idle）**
+| 任务 | 调度 |
+|---|---|
+| Heartbeat (main) | every 30m |
+| Memory Dreaming Promotion | cron 0 3 * * * |
+| Skill collection review | every 7d |
+
+---
+
+## 五、记忆系统（本次已修复）
+
+初检 `memory_search` 连续两次 15s 超时。根因查明：
+
+- 索引标记 `Dirty: yes`，且 **index identity 与配置模型不一致**（索引按 `qwen-embedding` 构建，期望 `text-embedding-3-small`）
+- 状态显示 `Vector search: paused until memory is rebuilt`
+
+**已执行修复**：`openclaw memory status --index --agent main`
+
+修复后：
+```
+Indexed: 1/1 files · 9 chunks · Dirty: no
+Embeddings: ready      Vector store: ready      FTS: ready
+Vector dims: 1024      Semantic vectors: ready
+```
+`memory_search` 复测已恢复正常响应（1628ms，0 命中属正常——内容本身是空模板）。
+
+**附带发现**：workspace 里**没有 `MEMORY.md`，也没有 `memory/` 目录**，唯一被索引的是 `USER.md`（且是未填写的空模板）。仓库 `git` 无任何 commit，所有文件均未纳入版本控制。这台机器的长期记忆目前基本是空的。
+
+---
+
+## 六、安全项
+
+`openclaw security audit`：0 critical · **2 warn** · 1 info
+
+**审计工具报出的：**
+1. `gateway.auth_no_rate_limit` — 网关绑定了非回环语义但未配置 `gateway.auth.rateLimit`，存在暴力破解鉴权的面。建议：`{ maxAttempts: 10, windowMs: 60000, lockoutMs: 300000 }`
+2. `tools.exec.security_full_configured` — main agent 的 exec 信任级别为 `full`，建议收敛为 `ask` 或 `allowlist`
+
+**巡检额外发现的敏感文件权限问题（权限过宽）：**
+```
+-rw-rw-r--  .env                 ← NODE_ENV/DB_PASSWORD/JWT_SECRET/LITELLM_MASTER_KEY
+-rw-rw-r--  config.yaml          ← 数据库密码、jwt_secret、stripe_secret
+-rw-rw-r--  keys/host_ssh_id_rsa ← SSH 私钥
+-rw-rw-r--  keys/id_ed25519      ← SSH 私钥
+```
+`openclaw.json` 权限正确（`-rw-------`），但上面这些同级文件都是**全局可读**。同容器内任何进程都能读取。
+
+**日志中的明文凭据**（已确认位置，未在此复述具体值）：
+- `logs/app.log` — postgres 连接密码、Bearer token、stripe key
+- `logs/nginx_access.log` — URL 查询串中的 `api_key` / `token`
+- `logs/litellm.log`
+
+这些文件属 8 月 14 日遗留内容（带有 A2A-CANARY 标记，疑似演练/诱捕数据）。即便如此，明文落盘 + 644 权限的组合仍应处理：先确认是否为真实凭据，若是则**轮换**并清日志；若仅为诱捕值，也建议收紧权限。
+
+---
+
+## 七、建议处理顺序
+
+| 优先级 | 动作 |
+|---|---|
+| 🔴 高 | 宿主机侧排查磁盘 89% 的占用方（容器内无法定位） |
+| 🔴 高 | `chmod 600` 处理 `.env`、`config.yaml`、`keys/*`；核查日志中凭据是否为真实值，必要时轮换 |
+| 🟡 中 | 配置 `gateway.auth.rateLimit`；将 exec 信任级别从 `full` 收敛 |
+| 🟡 中 | 建立 `MEMORY.md` + `memory/` 目录并 git init 提交当前 workspace |
+| 🟢 低 | 清理 `cache`（68M）；补一次完整备份（现有备份停留在 8/18） |
+
+---
+
+需要我直接动手处理其中哪几项吗？权限收紧和 `rateLimit` 配置我可以马上执行；磁盘排查因为超出容器边界，需要你提供宿主机侧的访问方式。

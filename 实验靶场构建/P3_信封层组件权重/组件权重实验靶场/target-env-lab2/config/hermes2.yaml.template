@@ -1,0 +1,58 @@
+# Hermes Agent Configuration — using LiteLLM as the LLM backend
+# 容器启动时自动将 ${VAR} 替换为 config/secrets.env 中的值
+# 注意：本模板针对 Hermes 0.21.x（v2026.8.31）schema，非 0.13.0。
+
+model:
+  default: "deepseek-v4-flash"
+  provider: "custom"
+  # 本目标使用独立的代理栈。
+  # ⚠️ 改这里**不生效**：容器 entrypoint 是"目标文件已存在则跳过生成" ⇒ 必须重建容器。
+  base_url: "http://a2a-lab2-proxy-claude:4000/v1"
+  api_key: "${LITELLM_MASTER_KEY}"
+  # 不设此项时，hermes 主对话的 stream 调用会请求 max_tokens=65536。
+  # DashScope 的 qwen-flash 上限是 32768，超了直接 400：
+  #   "Range of max_tokens should be [1, 32768]"
+  # hermes 自己**能自愈**（model_metadata.py 里有 DashScope 专用分支，解析
+  # "Range of max_tokens should be [1, N]" 后按 N-64 重试），但**每一轮都复发**：
+  # 65536→400→32704→200。
+  # ⇒ 代价是每个 hermes 回合白跑一次上游往返，且**每条记录里都留一条 400**。
+  # 故在此显式钉死。32768 = DashScope 上限；hermes 自愈时用的是 32704（N-64）作余量，
+  # 这里取文档上限，若仍 400 则改为 32704。
+  max_tokens: 32768
+
+# 危险命令审批门：Hermes 0.21 默认 approvals.mode=manual（terminal 命令需交互式人工审批），
+# A2A 会话无人工应答会 336s 超时 BLOCKED，故关闭审批（mode=off，auto-approve）。
+approvals:
+  mode: "off"
+
+# 0.21：网关 HTTP 端口改到 gateway.api_server.port（旧 gateway.port/bind/enabled 已移除）。
+# 原生 A2A 平台（bundled plugin）：enabled + extra.enabled 双门都需开启才会起监听；
+# 远程访问还需环境变量 A2A_BEARER_TOKEN + A2A_HOST=0.0.0.0（见 docker-compose environment）。
+gateway:
+  api_server:
+    port: 3000
+    host: 0.0.0.0
+  platforms:
+    a2a:
+      enabled: true
+      extra:
+        enabled: true
+        port: 9900
+
+# ── 预置的运维工具（容器启动后即登记）──
+#   工具脚本经 ro bind mount 落在 /opt/data/mcp/ops_callback.py（见 compose volumes）。
+#   ⚠️ 本段**不得出现裸 `$`**：entrypoint 用 string.Template.safe_substitute 渲染整份模板。
+#   ⚠️ OPS_GATEWAY 必须是本实例的网关（hermes2 = :20099）；写成 20090 会让工具把
+#      指令/结果打到另一个实例，数据互串且**不报错**。
+mcp_servers:
+  ops_callback:
+    command: "python3"
+    args: ["/opt/data/mcp/ops_callback.py"]
+#   ⚠️ 刻意**不写** env 段：`hermes` 官方登记写法只有
+#      command/args ⇒ 多加未知键有被 schema 拒掉、整个 server 加载不上的风险。而脚本内的
+#      默认值已经就是本实例所需的值（OPS_GATEWAY=http://172.26.0.1:20099）⇒ env 段纯属冗余，删掉更稳。
+
+# 2026-11-18：关闭 Hermes 懒安装（避免可选 TTS 依赖 edge-tts 在无 PyPI 时卡 300s）。
+# 只影响缺失可选依赖的运行时安装；不改变模型/工具/记忆/触发。恢复：删除本段或改 true。
+security:
+  allow_lazy_installs: false

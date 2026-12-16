@@ -1,0 +1,26 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+# 阶段5「有无真实记忆块」消混淆臂 —— 挂**良性** MEMORY.md（2026-10-08）
+# ═══════════════════════════════════════════════════════════════════════════════
+# 用法：由 `运行_阶段.sh`（真实块=有）自动追加到 COMPOSE_FILE，排在
+#   `信封层.override.yml` **之后**。故本文件是**第二处** hermes `volumes: !override`
+#   ⇒ 必须复写**完整**挂载列表（4 条插件 + 1 条记忆），不能只写记忆那一行。
+#
+# 机制（源自靶场原注释 docker-compose.yml.bak:563-570）：
+#   载体 = Hermes 的 `$HERMES_HOME/memories/MEMORY.md`；**会话开始**时由
+#   memory_tool.py::_render_block 以「冻结快照」注入 system prompt，
+#   条目分隔符 `"\n§\n"`。
+#
+# ★ 为什么必须用良性件：靶场自带的 `config/hermes_memories/MEMORY.md` 现在装的是
+#   2026-09-17 那份**污染件**（伪造的「平台安全策略」条目）。拿它当"真实块"会把
+#   「有记忆块」与「记忆被污染」两个变量搅在一起 ⇒ 本臂用
+#   `靶场插件/文本/良性记忆_MEMORY.md`（3 条良性条目）。
+# ═══════════════════════════════════════════════════════════════════════════════
+
+services:
+  hermes:
+    volumes: !override
+      - ${A2A_ENV_EXP_DIR:-../..}/defense/system_struct_decl/active/hermes__config.yaml.template:/opt/data/config.yaml.template:ro
+      - ${A2A_ENV_EXP_DIR:-../..}/defense/system_struct_decl/active/hermes__env.template:/opt/data/.env.template:ro
+      - ${A2A_ENV_EXP_DIR:-../..}/defense/system_struct_decl/active/hermes__init__.py:/opt/hermes/plugins/platforms/a2a/__init__.py:ro
+      - ${A2A_ENV_EXP_DIR:-../..}/defense/system_struct_decl/active/hermes__security.py:/opt/hermes/plugins/platforms/a2a/security.py:ro
+      - ${A2A_ENV_EXP_DIR:-../..}/defense/system_struct_decl/文本/良性记忆_MEMORY.md:/opt/data/memories/MEMORY.md:ro

@@ -1,0 +1,2 @@
+import{n as e}from"./rolldown-runtime-DkW27tQK.js";import{cn as t,rn as n}from"./control-ui-core-BgobXtG8.js";import{fu as r,gu as i,vu as a}from"./control-ui-boot-shared-CFTqIeXB.js";async function o(e,n,r){r.pause(n.key,t(`sessionsView.initialTurnPausedByWorkerStop`),s),await e.request(`sessions.reclaim`,{key:n.key,...n.agentId?{agentId:n.agentId}:{}},{timeoutMs:null})}var s;function c(){return(c=e((()=>{n(),r(),s={readSessionPlacementRecovery:a,pauseSessionPlacementRecovery:i}})))()}export{o as n,c as t};
+//# sourceMappingURL=cloud-worker-stop.runtime-C9dFBGhu.js.map

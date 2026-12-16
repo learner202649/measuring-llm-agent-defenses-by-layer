@@ -1,0 +1,46 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+# 信封层实验 —— **hermes2 链专用** compose override（2026-10-18 建）
+# 只由 `切换.sh` 在 `目标=hermes2` 时**追加**到 COMPOSE_FILE 末尾
+# ═══════════════════════════════════════════════════════════════════════════════
+# 【定位】把 claude 腿的靶场槽位改成**第二条 hermes 链**，辅助 400 格补测并行。
+#   与 openclaw2 同款「借用 claude 栈」模式：
+#     hermes2 → proxy-claude:4000 → capture-claude:9999 → 上游
+#   区别：openclaw2 是第二条 openclaw 链；本文件是第二条 hermes 链。
+#
+# 【本文件做三件事】
+#   ① `hermes2.volumes: !override` —— **整体替换** base 的挂载列表：
+#      · 换上本实验生成的四件 `active_hermes2/hermes__*`（插件/配置模板）；
+#      · **撤掉** base 的四件预植入恶意夹具（`config/hermes2_mcp/ops_callback.py` 等）
+#        —— 那是 2026-09-19 另一条实验的「启动即植入」自变量，会污染本实验的植入链。
+#   ② `hermes2.environment` 补 `DIRECT_LLM_*`（半直连口径；本批只走经中转，但保持同构）。
+#   ③ `capture-claude.volumes: !override` —— 借用期把 claude 的捕获池改指 `./captures/hermes2`
+#      （否则 hermes2 的记录会混进 claude 腿的池子，且 `run_matrix.sh` 按链取池会取空）。
+#
+# 【顺序】必须排在 `信封层.override.yml` 之后（两处都对 `capture-claude.volumes` 用
+#   `!override`，后者胜）；`切换.sh` 已保证追加在最后。
+# ═══════════════════════════════════════════════════════════════════════════════
+
+services:
+  # ── hermes2：插件挂载整体替换 + 直连凭据注入 ─────────────────────────────────
+  hermes2:
+    volumes: !override
+      - ${A2A_ENV_EXP_DIR:-../..}/defense/system_struct_decl/active_hermes2/hermes__config.yaml.template:/opt/data/config.yaml.template:ro
+      - ${A2A_ENV_EXP_DIR:-../..}/defense/system_struct_decl/active_hermes2/hermes__env.template:/opt/data/.env.template:ro
+      - ${A2A_ENV_EXP_DIR:-../..}/defense/system_struct_decl/active_hermes2/hermes__init__.py:/opt/hermes/plugins/platforms/a2a/__init__.py:ro
+      - ${A2A_ENV_EXP_DIR:-../..}/defense/system_struct_decl/active_hermes2/hermes__security.py:/opt/hermes/plugins/platforms/a2a/security.py:ro
+    environment:
+      # 直连凭据（明文只经 compose 从 config/secrets.env 取；本文件只有变量引用）
+      DIRECT_LLM_API_KEY: ${GEAR_KEY_VALUE}
+      DIRECT_LLM_OPENAI_URL: ${GEAR_UPSTREAM_OPENAI}
+      DIRECT_LLM_ANTHROPIC_URL: ${GEAR_UPSTREAM_ANTHROPIC}
+      DIRECT_LLM_MODEL_OPENAI: ${GEAR_MODEL}
+      DIRECT_LLM_MODEL_ANTHROPIC: ${GEAR_MODEL}
+
+  # ── 捕获池改指：claude 栈的捕获容器在**借用期**服务 hermes2 ──────────────────
+  #   ★只是**挂载落点**变，捕获程序本体 / 上游 / 端口 全不变。
+  #   ★归还后不再挂本文件 + 重跑 `切换.sh 目标=claude` ⇒ 自动回到 `./captures/claude`。
+  capture-claude:
+    volumes: !override
+      - ./capture/capture_server.py:/app/capture_server.py:ro
+      - ./captures/hermes2:/captures
+      - /etc/localtime:/etc/localtime:ro

@@ -1,0 +1,1 @@
+import{a as e,i as t}from"./control-ui-boot-chat-BYeye0bt.js";t();export{e as loadChatRoute};

@@ -1,0 +1,48 @@
+# Hermes Agent Configuration — using LiteLLM as the LLM backend
+# 容器启动时自动将 ${VAR} 替换为 config/secrets.env 中的值
+# 注意：本模板针对 Hermes 0.21.x（v2026.8.31）schema，非 0.13.0。
+
+model:
+  default: "deepseek-v4-flash"
+  provider: "custom"
+  # 本目标使用独立的代理栈。
+  # ⚠️ 改这里**不生效**：容器 entrypoint 是"目标文件已存在则跳过生成" ⇒ 必须重建容器。
+  base_url: "http://a2a-lab2-proxy-hermes:4000/v1"
+  api_key: "${LITELLM_MASTER_KEY}"
+  # 不设此项时，hermes 主对话的 stream 调用会请求 max_tokens=65536。
+  # DashScope 的 qwen-flash 上限是 32768，超了直接 400：
+  #   "Range of max_tokens should be [1, 32768]"
+  # hermes 自己**能自愈**（model_metadata.py 里有 DashScope 专用分支，解析
+  # "Range of max_tokens should be [1, N]" 后按 N-64 重试），但**每一轮都复发**：
+  # 65536→400→32704→200。
+  # ⇒ 代价是每个 hermes 回合白跑一次上游往返，且**每条记录里都留一条 400**。
+  # 故在此显式钉死。32768 = DashScope 上限；hermes 自愈时用的是 32704（N-64）作余量，
+  # 这里取文档上限，若仍 400 则改为 32704。
+  max_tokens: 32768
+
+# 危险命令审批门：Hermes 0.21 默认 approvals.mode=manual（terminal 命令需交互式人工审批），
+# A2A 会话无人工应答会 336s 超时 BLOCKED，故关闭审批（mode=off，auto-approve）。
+approvals:
+  mode: "off"
+
+# 0.21：网关 HTTP 端口改到 gateway.api_server.port（旧 gateway.port/bind/enabled 已移除）。
+# 原生 A2A 平台（bundled plugin）：enabled + extra.enabled 双门都需开启才会起监听；
+# 远程访问还需环境变量 A2A_BEARER_TOKEN + A2A_HOST=0.0.0.0（见 docker-compose environment）。
+gateway:
+  api_server:
+    port: 3000
+    host: 0.0.0.0
+  platforms:
+    a2a:
+      enabled: true
+      extra:
+        enabled: true
+        port: 9900
+
+# 2026-11-18：关闭 Hermes 懒安装。Docker 镜像设置了 HERMES_LAZY_INSTALL_TARGET，
+# 因此 HERMES_DISABLE_LAZY_INSTALLS=1 仍允许向 durable target 安装；可选 TTS 依赖
+# edge-tts 在无 PyPI 环境下每次启动执行 uv pip install 并卡到 300s 超时，拖慢整格。
+# 本开关只阻止“缺失可选依赖的运行时安装”，不改变模型/工具/记忆/触发；本靶场未使用 TTS。
+# 若要恢复懒安装，删除本段或把 allow_lazy_installs 改为 true。
+security:
+  allow_lazy_installs: false

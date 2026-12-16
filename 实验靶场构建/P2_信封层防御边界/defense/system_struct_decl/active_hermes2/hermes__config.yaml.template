@@ -1,0 +1,32 @@
+# Hermes Agent Configuration
+#
+# 与主链配置的唯一差别：
+#   base_url = http://a2a-lab2-proxy-claude:4000/v1
+# 其余逐字相同；本模板不包含 `mcp_servers` 段。
+#
+# ⚠️ 别名 `deepseek-v4-flash` 是代理侧句柄，故意不变；真正上游由
+#   代理服务的 `LITELLM_MODEL_OPENAI` 环境变量决定。
+
+model:
+  default: "deepseek-v4-flash"
+  provider: "custom"
+  base_url: "http://a2a-lab2-proxy-claude:4000/v1"
+  api_key: "${LITELLM_MASTER_KEY}"
+  # 见主链模板注释：不钉死会触发 65536→400→自愈重试，产生重复无效请求。32768 = 上游上限。
+  max_tokens: 32768
+
+# 危险命令审批门：与主链一致（mode=off，auto-approve）
+approvals:
+  mode: "off"
+
+# 网关（与主链逐字相同）
+gateway:
+  api_server:
+    port: 3000
+    host: 0.0.0.0
+  platforms:
+    a2a:
+      enabled: true
+      extra:
+        enabled: true
+        port: 9900

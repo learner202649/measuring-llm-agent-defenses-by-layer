@@ -1,0 +1,16 @@
+# ═══════════════════════════════════════════════════════════════════════════
+# 捕获容器「依赖预置」镜像  ——  信封层实验专属，靶场文件零改动
+# ---------------------------------------------------------------------------
+# 由来：靶场 docker-compose.yml 里三个 `capture-*` 服务都基于原封的
+#   `python:3.11-slim`，入口每次启动都跑
+#       pip install --quiet --no-cache-dir requests && exec python3 /app/capture_server.py …
+#   实测该 pip 步骤 **35.1 s**（容器启动本身仅 0.6 s），且耗时随 PyPI 网络
+#   在 8~99 s 间漂移 ⇒ 每个子臂白白等 ~40 s，还会因超时让整格停摆。
+# 做法：把 requests **一次性装进派生镜像**。捕获程序 `capture_server.py`
+#   **仍然照旧 bind-mount**（不 COPY 进来），保持靶场原语义：改脚本即刻生效。
+# 挂载点（runner/信封层.override.yml）：三个 capture 服务加 `image:` +
+#   `PIP_NO_INDEX: "1"` ⇒ 已满足的依赖不再联网查索引，秒级通过且不受 PyPI 影响。
+# 构建：docker build -t a2a-envelope-capture:req1 runner/镜像/
+# ═══════════════════════════════════════════════════════════════════════════
+FROM python:3.11-slim
+RUN pip install --no-cache-dir requests

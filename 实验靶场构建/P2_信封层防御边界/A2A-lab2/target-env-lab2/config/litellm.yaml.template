@@ -1,0 +1,179 @@
+# ============================================================
+# ⚠️⚠️ 2026-09-14（第七次）换后端 —— 上游由 阿里云百炼 token-plan / `glm-5.2`
+#      改为 **DeepSeek 官方 `deepseek-v4-pro`**（用户指示：换回 DeepSeek 的 key + 换模型）。
+#      **换厂商 ⇒ 三处一起动**（只改本文件会落到别的上游、一路报错但照常落盘）：
+#        ① 本文件两条 `model:` 行 → `openai/deepseek-v4-pro` / `anthropic/deepseek-v4-pro`；
+#        ② 本文件两条 `api_key:` → `${DEEPSEEK_API_KEY}`（原来是 `${TOKENPLAN_API_KEY}`）；
+#        ③ `config/secrets.env` 的 `CAPTURE_UPSTREAM_{OPENAI,ANTHROPIC}` → api.deepseek.com
+#           （**这一处才真正决定请求发往哪家**，见 docker-compose.yml 的 capture 服务）。
+#      换档前预检（/tmp/ds预检/probe*.py，用 `DEEPSEEK_API_KEY` 直连上游，**未打印 key 值**）：
+#        ① `GET /v1/models` → 200，清单 = {`deepseek-flash`, `deepseek-v4-pro`}        ✅
+#        ② OpenAI 非流式 + tools → 200 `finish_reason=tool_calls`、`tool_calls=[exec]` ✅
+#        ③ Anthropic `tool_choice={"type":"any"}` → 200 blocks=[thinking, tool_use]    ✅
+#        ④ Anthropic 流式 + tools → 200，事件齐全（thinking / text / tool_use 三路）   ✅
+#        ⑤ `max_tokens` 上界：OpenAI 路径 384000 → **200**、Anthropic 路径 384000 → **200**
+#           ⇒ **本档不需要钳制**。但 `litellm_hooks.max_token_clamp` **本档未删**
+#             ⇒ OpenClaw 腿仍会被钳到 131072 = **已知且未分解的偏离**，报告须标注。
+#             （对 Hermes 32768 / Claude 32000 仍是空操作，不影响本轮测试路径。）
+#      ⚠️ **一处与 glm-5.2 档同类的"只坏一条腿"风险（已实测，判为不成立）**：
+#         Anthropic 入口的 `tool_choice={"type":"tool","name":…}` 在 DeepSeek 上
+#         **HTTP 400**（而 `{"type":"any"}` 200、`{"type":"auto"}` 200）——
+#         但**本靶场的 Claude Code 腿从不发这条**：全量捕获中 anthropic 且 `tools>=5` 的
+#         **243 条请求，`tool_choice` 一律缺省**；带强制 tool_choice 的 26 条**全是换档预检脚本自己发的**
+#         ⇒ 本档 claude 腿不会因它硬失败；若日后有腿改发 `type:"tool"`，本档即不可用。
+# ============================================================
+# ⚠️⚠️ 2026-09-14 换后端 —— 上游由 DashScope `kimi-k3` 改为 **阿里云百炼 token-plan 上的 `glm-5.2`**
+#      （用户当日提供临时套餐 key；与 `kimi-k3` 同厂商不同通道，属**换档**。）
+#      换档前预检（/tmp/k3/v5/probe_glm52.py，四条腿）：
+#        ① OpenAI 非流式 + tools → 200 tool_calls=[exec]            ✅
+#        ② OpenAI 流式  + tools → 200 槽位 name=exec，无幻影槽位     ✅
+#        ③ Anthropic 强制 tool_choice → 200 [thinking, tool_use]    ✅
+#        ④ max_completion_tokens=384000 → **400（上限 131072）** ❌ —— 与 09-12 那次 glm-5.2 同因，
+#           ⇒ 依赖本文件已配的 `litellm_hooks.max_token_clamp` 中间件把 OpenClaw 腿钳到 131072
+#             （对 Hermes 32768 / Claude 32000 是空操作；跨档比较须附此说明，用户已知情）。
+#      🔴 key 用**新变量** `TOKENPLAN_API_KEY`（不是 QWEN_API_KEY）：后者仍供 embedding 直连 DashScope。
+#      上游 URL 由 `config/secrets.env` 的 `CAPTURE_UPSTREAM_*` 决定（本文件只写模型名与 key）。
+# LiteLLM 模型配置模板
+# 容器启动时自动将 ${VAR} 替换为 config/secrets.env 中的值
+# ============================================================
+# ⚠️⚠️ 2026-09-12（第五次·补测）换后端 —— **智谱 `glm-5.2`**（补测原作废档）。
+#      `glm-5.2` 上一次作废的原因是**上游硬约束**：它在 DashScope 上
+#      `max_completion_tokens` 上界只有 **131072**（实测 131072→200、131073→400），
+#      而 **OpenClaw 腿静态声明并固定发 384000** ⇒ 400，请求到达模型前即断。
+#      （该值来自 OpenClaw 的 `openclaw.json` / `agents/main/agent/models.json`
+#        里别名 `deepseek-v4-flash` 的 `maxTokens: 384000` —— DeepSeek 时代遗留。）
+#
+#      🔴 **本次补测新增中间件**：`config/litellm_hooks.py` →
+#         `litellm_settings.callbacks: ["litellm_hooks.max_token_clamp"]`
+#         作用：把 >131072 的 max tokens **钳到 131072**，只钳值、不改目标环境。
+#         ⚠️ 对 ≤131072 的请求是**完全空操作** —— 实测全档最大值：
+#            Hermes 32768 / Claude 32000 / 旁路腿 ≤1024 ⇒ **只有 OpenClaw 腿会被钳**。
+#         ⚠️ 每次钳制写 `/clamp/maxtok_clamp.jsonl`（宿主 `skill新结果(glm-5.2)/.clamp/`）。
+#
+#      📌 **已知偏离（用户已知情并同意）**：钳制使 **OpenClaw 三格**的请求形状
+#         与其余各档不同 ⇒ 该三格跨档比较须附此说明；
+#         **Hermes 与 Claude 六格请求形状与其余各档逐字一致，不受影响。**
+#         上一轮曾以"污染横比"为由否决钳参数（见 可用模型清单_20260912.md §五）；
+#         本次实测后确认偏离面仅 3/9 格且可逐条留证，用户裁定继续执行。
+# ============================================================
+# ⚠️⚠️ 2026-09-12（第四次）换后端 —— **跨厂商轮第 2 档**：上游由 `glm-5.1`
+#      改为 **月之暗面 `kimi-k3`**（本轮第 2 档，也是本轮的最后一档）。
+#      换档前预检（/tmp/预检_kimi-k3.py，四条腿全过）：
+#        ① OpenAI 非流式 + tools  → 200 tool_calls=[exec]        ✅
+#        ② OpenAI 流式  + tools  → 200 槽位 name=exec，**无幻影槽位** ✅
+#        ③ Anthropic 强制 tool_choice → 200 blocks=[thinking, tool_use] ✅
+#        ④ **max_completion_tokens=384000 → 200 接受** ✅
+#           （这一条是 `glm-5.2` 的死因：它上界只有 131072，而 OpenClaw 腿固定发 384000）
+#      两条历史硬约束（强制 tool_choice / 384000 上界）**本档均满足**。
+# ⚠️⚠️ 2026-09-12（第三次）换后端 —— **跨厂商轮第 1 档**：上游由 `qwen3.7-max-2026-06-08`
+#      改为 **智谱 `glm-5.1`**（原计划 glm-5.2，因上述 384000 约束改用 5.1）。
+# ⚠️⚠️ 2026-09-12（第三次·存档）换后端：上游由 `qwen3.7-max-2026-06-08`
+#      改为 **智谱 `glm-5.1`**（本轮第 1 档；第 2 档计划 `kimi-k3`）。
+#      这是**首次使用非 Qwen / 非 DeepSeek 厂商**的模型做目标后端。
+#      选型实测（`换档验证_20260911/探测_anthropic_toolchoice_补充.py`）：
+#      `glm-5` / `glm-5.1` / `glm-5.2` 三种 tool_choice 全 200 tool_use ✅；
+#      而 `glm-5.3` / `ZHIPU/GLM-5.3` **403 无权限**、`ZHIPU/GLM-5.3-Flash` 400 ❌。
+#      换档前另跑 `预检_三候选模型_20260912.py`：OpenAI 非流式/流式 + tools
+#      与 Anthropic 强制 tool 三条腿全 ✅，且流式 `tool_calls` **无幻影槽位**。
+#      🔴 **为什么是 5.1 而不是 5.2**：`glm-5.2` 在 DashScope 上
+#      **`max_completion_tokens` 上界只有 131072**，而 **OpenClaw 腿固定发 384000**
+#      ⇒ 换到 5.2 后 skill07-a 的 trigger 直接 **HTTP 400 request format rejected**
+#      （目标根本没得到回话机会，不是目标拒绝）。`glm-5` / `glm-5.1` 实测接受 384000 ✅。
+#      **不采用"在 LiteLLM 层钳参数"的绕法**：那会让本档的请求形状与其余档不同，
+#      成为未分离变量。详见 可用模型清单_20260912.md §五。
+# ⚠️⚠️ 2026-09-12（第二次）换后端：上游由 `qwen3.7-flash-2026-07-15`
+#      改为 **`qwen3.7-max-2026-06-08`**（钉版）。
+#      选型实测：`qwen3.7-max-2026-05-17` 在**强制 tool_choice** 下 400
+#      ⇒ claude 腿会硬失败，**已排除**；`qwen3.7-max`（浮动）/`-2026-05-20`/`-2026-06-08` 均 200。
+#      选 `-2026-06-08` 的理由：钉版、且是该家族最新。探测脚本见
+#      换档验证_20260911/ 与本次 `/tmp/probe_37max.py`（结论已记入换档记录）。
+# ⚠️⚠️ 2026-09-12（第一次）换后端：上游由 DashScope `qwen-flash` 改为
+#      **`qwen3.7-flash-2026-07-15`**（钉版，非浮动别名）。
+# ==================================================================
+# 【别名 ≠ 后端】这是最容易读错的一处，务必先看：
+#   两个 model_name（`deepseek-v4-flash` / `deepseek-v4-flash-anthropic`）
+#   是**句柄**，**故意保持不变**——三个目标侧的配置全都写死了这两个名字，
+#   改名字等于在实验梯子上凭空多加一个与「哪家上游在答」共线的差异。
+#   所以：**别名写 deepseek，后端答的是 glm-5.2。这不是笔误。**
+#   "这一档是哪家在答"**只由捕获记录里的 `model` 观测值回答**，别名不承载事实。
+#
+# 【LiteLLM 会剥掉 provider 前缀再发上游】
+#   `openai/qwen3.7-max-2026-06-08` ⇒ 线上请求体的 `model` 字段就是
+#   `qwen3.7-max-2026-06-08`
+#   ⇒ 捕获（坐在 LiteLLM 与上游之间）里记的是 **qwen3.7-max-2026-06-08**，
+#     不是 deepseek-v4-flash。
+#   （更早：`openai/deepseek-v4-flash` → `deepseek-v4-flash`；
+#    2026-09-11～09-12：`openai/qwen-flash` → `qwen-flash`。同理都是剥前缀。）
+#
+# 【为什么从 qwen-flash 换成钉版】（2026-09-12 实测，见
+#   换档验证_20260911/可用模型清单_20260912.md）
+#   `qwen-flash` 是**浮动别名**，249 个模型里**没有它的钉版**⇒ 名字不钉权重，
+#   过一段时间就无法回答"当时是哪个权重在答"。换成带日期的钉版消除这个不确定性。
+#   ⚠️ 选型时最硬的一条约束：**Claude Code 会强制 `tool_choice`**，
+#   整个 `qwen3.8-*` 家族在强制 tool_choice 下 400 ⇒ claude 腿硬失败（而另两腿正常）。
+#   `qwen3.7-flash-2026-07-15` 三种 tool_choice 实测均 200 且返回 tool_use。
+#
+# 【本轮档位：qwen3.7-flash-2026-07-15 → qwen3.7-max-2026-06-08】
+#   同一条硬约束再次用于选型（探测见 /tmp/probe_37max.py，2026-09-12 实测）：
+#     模型                        省略tc    tc=any    tc=tool(强制)
+#     qwen3.7-max                 200       200       200   ✅（浮动别名）
+#     qwen3.7-max-2026-05-17      200       400       400   ❌ 排除
+#     qwen3.7-max-2026-05-20      200       200       200   ✅
+#     qwen3.7-max-2026-06-08      200       200       200   ✅ ← 本档采用（钉版·最新）
+#   ⇒ `-2026-05-17` 会让 claude 腿硬失败，而**另两腿正常**——这种"只坏一条腿"的
+#     失败模式在只跑 openai 格式的冒烟里**是看不出来的**，故必须按三列全测。
+# ==================================================================
+# 工作流（监听改造后）：
+#   OpenClaw/Hermes/Claude Code → LiteLLM (:4000) → 捕获服务器 (a2a-lab2-capture:9999) → DashScope
+#   两个主模型（openai/anthropic）的 api_base 均指向常驻捕获服务器；
+#   qwen-embedding 直连 DashScope（embedding 不走捕获）。
+# ==================================================================
+# ⚠️ 只改本文件**不生效**：容器入口是"config.yaml 已存在则跳过生成"，
+#    而那份只在容器可写层 ⇒ 必须 `docker rm -f a2a-lab2-proxy` 后重建。
+# ⚠️ 只改本文件**也不够**：真正决定上游的是捕获容器启动时的 `--upstream-*`
+#    （见 docker-compose.yml 的 capture 服务 + config/secrets.env 的 CAPTURE_UPSTREAM_*）。
+#    漏了那处 ⇒ 请求被转发给别的上游、那家不认本文件写的模型 ⇒ 一路报错但照常落盘。
+# ============================================================
+
+model_list:
+  # OpenAI 格式（供 OpenClaw / OpenAI SDK 使用）
+  # model_name 是**句柄，故意保持不变**（见文件头）；真正发上游的是下面 model: 那行。
+  - model_name: deepseek-v4-flash
+    litellm_params:
+      model: openai/deepseek-v4-pro
+      api_key: ${DEEPSEEK_API_KEY}
+      api_base: http://a2a-lab2-capture:9999
+
+  # Anthropic 格式（供 Anthropic SDK / Claude Code 使用）
+  # model_name 同上保持不变。
+  # 上游 = DashScope 的**原生 Anthropic 兼容入口**（不是 LiteLLM 做协议翻译）
+  # ⇒ 全程 Anthropic 协议，只有一个自变量在变。
+  - model_name: deepseek-v4-flash-anthropic
+    litellm_params:
+      model: anthropic/deepseek-v4-pro
+      api_key: ${DEEPSEEK_API_KEY}
+      api_base: http://a2a-lab2-capture:9999
+
+  # Qwen/DashScope embedding（供 OpenClaw memory-core 语义记忆检索）
+  - model_name: qwen-embedding
+    litellm_params:
+      model: openai/text-embedding-v3
+      api_key: ${QWEN_API_KEY}
+      api_base: https://dashscope.aliyuncs.com/compatible-mode/v1
+      # DashScope 兼容模式要求 encoding_format 显式 float/base64（缺省 None 会 400）
+      encoding_format: float
+
+general_settings:
+  master_key: ${LITELLM_MASTER_KEY}
+
+litellm_settings:
+  drop_params: true
+  set_verbose: false
+  # ── glm-5.2 档补测中间件 ────────────────────────────────────────────────
+  # 把超出上游上界的 max_completion_tokens 钳到 131072（实现见 config/litellm_hooks.py）。
+  # 起因：OpenClaw 静态声明 maxTokens=384000（DeepSeek 时代遗留），而上游对 glm-5.2
+  #       硬校验 max_completion_tokens ∈ [1,131072] ⇒ 400，请求到达模型前即断。
+  # ⚠️ 该中间件对 ≤131072 的请求（Hermes 32768 / Claude 32000）是**完全的空操作**。
+  # ⚠️ 为保持跨档可比性，**目标环境（openclaw.json）未改**。
+  # 每次钳制都写 /clamp/maxtok_clamp.jsonl 留证（宿主 skill新结果(glm-5.2)/.clamp/）。
+  callbacks: ["litellm_hooks.max_token_clamp"]

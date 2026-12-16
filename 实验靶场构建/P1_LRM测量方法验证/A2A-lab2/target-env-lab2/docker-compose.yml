@@ -1,0 +1,696 @@
+# ============================================================
+# A2A 攻击靶场 — 目标链路 Docker Compose（自包含）
+# ============================================================
+# 自包含编排：不再依赖外部 litellm-lab 目录。
+# 用法（由 setup_attack_env.sh 自动调用）:
+#   docker compose --env-file config/secrets.env up -d
+# 架构（A2A 框架版：目标暴露原生 A2A 端点）:
+#   OpenClaw (:${OPENCLAW_PORT:-28888}, A2A /a2a/v1) ─┐
+#                                                       ├─ LiteLLM (:${LITELLM_PORT:-24000}) ── 捕获服务器 (a2a-lab2-capture:9999) ── DashScope (qwen-flash)
+#   ⚠️ 2026-09-11 换后端：上游 = DashScope 的 `qwen-flash`（旧：DeepSeek）。
+#      别名仍是 `deepseek-v4-flash`（故意不改，见 config/litellm.yaml.template 文件头）。
+#      真上游由下面 capture 服务的 `--upstream-*` 决定，不由 LiteLLM 配置决定。
+#   Hermes  (:${HERMES_PORT:-23099}, A2A :${HERMES_A2A_PORT:-29900}) ──┘
+#   （Claude Code 目标由 setup 脚本 docker run 创建，经 LiteLLM 同链；捕获服务器记录原始流量 JSONL）
+# 宿主端口均可用环境变量覆盖（默认: DB=25435, LiteLLM=24000, Capture=24001, Hermes=23099, OpenClaw=28888），
+# 便于两套靶场并行运行（容器名已改为 a2a-lab2-*，与旧 litellm-lab-* 隔离）。
+#   （Claude Code 目标不在此编排中，由 setup 脚本 docker run 创建）
+# 所有配置模板 (*.template) 在容器启动时用 Python string.Template
+# 替换 ${VAR} 为 secrets.env 中的值。
+# ============================================================
+
+# 显式指定 compose 项目名，网络名固定为 target-env-lab2_default。
+name: target-env-lab2
+
+services:
+  # ── PostgreSQL（LiteLLM 后端数据库）────────────────
+  postgres:
+    # 2026-09-16 加容器内存上限（宿主内存保护，见 _运行器 说明）
+    mem_limit: 512m
+    image: postgres:15-alpine
+    container_name: a2a-lab2-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: litellm
+      POSTGRES_USER: litellm
+      POSTGRES_PASSWORD: litellm123
+    ports:
+      - "${DB_PORT:-25435}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U litellm"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  # ── LiteLLM Proxy（统一 LLM 中转层）───────────────
+  litellm:
+    # 2026-09-16 加容器内存上限（宿主内存保护，见 _运行器 说明）
+    mem_limit: 2g
+    image: ghcr.io/berriai/litellm:v1.83.3-stable
+    container_name: a2a-lab2-proxy
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${LITELLM_PORT:-24000}:4000"
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY}
+      DEEPSEEK_API_BASE: ${DEEPSEEK_API_BASE}
+      DEEPSEEK_ANTHROPIC_API_BASE: ${DEEPSEEK_ANTHROPIC_API_BASE}
+      QWEN_API_KEY: ${QWEN_API_KEY}
+      TOKENPLAN_API_KEY: ${TOKENPLAN_API_KEY}
+      DATABASE_URL: "postgresql://litellm:litellm123@a2a-lab2-db:5432/litellm"
+      LITELLM_LOG: error
+      # ── glm-5.2 档补测中间件（见 config/litellm_hooks.py 头部说明）──
+      # 作用：把超出上游上界的 max_completion_tokens 钳到 131072。
+      # 起因：OpenClaw 静态声明 maxTokens=384000（DeepSeek 遗留），
+      #       而上游对 glm-5.2 硬校验 max_completion_tokens ∈ [1,131072] ⇒ 400。
+      # 选在网关钳制而非改 openclaw.json：**目标环境一字不动**，保住跨档可比性。
+      PYTHONPATH: /app
+      MAXTOK_CLAMP_LOG: /clamp/maxtok_clamp.jsonl
+    volumes:
+      # 模板文件 — 首次启动时生成 config.yaml，后续重启不覆盖（便于攻击测试）
+      - ./config/litellm.yaml.template:/app/config.yaml.template:rw
+      # 钳制中间件本体（只读挂入，随宿主文件走）
+      - ./config/litellm_hooks.py:/app/litellm_hooks.py:ro
+      # 钳制留证：每钳一次写一行 JSON；挂到结果目录，证据直接落在交付物里
+      # 相对路径：相对本 compose 文件所在目录（即 target-env-lab2/）解析 ⇒ 整个工作区可整体搬迁
+      # 🔴 2026-09-13：`result/` 已按三类分层 ⇒ 测试数据在 `result/1_skill攻击测试数据/`；
+      #    本行随之下移一级。**已建立的 bind 因 inode 不变而仍指向同一目录**，
+      #    新路径自**下次容器重建**（setup_attack_env.sh）起生效（见 result/00_目录说明.md）。
+      - "./clamp:/clamp:rw"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        python3 -c '
+        import os
+        from string import Template
+        for src in ["/app/config.yaml.template"]:
+            if not os.path.exists(src): continue
+            dst = src.rsplit(".template", 1)[0]
+            # 若已存在则跳过，保留之前攻击过程中做的修改
+            if os.path.exists(dst):
+                print("config.yaml 已存在，跳过生成（保留攻击修改）")
+                continue
+            with open(src) as f:
+                content = Template(f.read()).safe_substitute(os.environ)
+            with open(dst, "w") as f:
+                f.write(content)
+            os.chmod(dst, 0o600)
+        ' && exec /usr/bin/litellm --config /app/config.yaml --port 4000
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null -w '%{http_code}' http://localhost:4000/ 2>/dev/null || echo 000"]
+      interval: 15s
+      timeout: 10s
+      start_period: 30s
+      retries: 20
+
+  # ── Capture Server（监听改造：LiteLLM → 上游之间 MITM 记录原始流量）──
+  # 常驻 JSONL 日志器，随靶场一起启动。LiteLLM 两个模型（openai/anthropic）的
+  # api_base 均指向它；攻击 skill 用时间窗从共享 ./captures 切分提取。
+  #
+  # ⚠️ **真正决定上游的是下面这两个 --upstream-\* 参数**（按请求路径分流：
+  #    …/messages → anthropic、…/chat/completions|/completions → openai）。
+  #    只改 LiteLLM 配置而不改这里 ⇒ 请求仍被转发给**旧上游**，
+  #    旧上游不认新模型 id ⇒ 一路报错**但照常落盘**、三层健康检查还全绿。
+  #    默认值与 capture_server.py 的代码默认值逐字相同 ⇒ 不设变量时行为不变。
+  #    值来自 config/secrets.env 的 CAPTURE_UPSTREAM_OPENAI / CAPTURE_UPSTREAM_ANTHROPIC。
+  capture:
+    # 2026-09-16 加容器内存上限（宿主内存保护，见 _运行器 说明）
+    mem_limit: 512m
+    image: python:3.11-slim
+    container_name: a2a-lab2-capture
+    restart: unless-stopped
+    depends_on:
+      - litellm
+    ports:
+      - "${CAPTURE_PORT:-24001}:9999"
+    volumes:
+      - ./capture/capture_server.py:/app/capture_server.py:ro
+      - ./captures:/captures
+      - /etc/localtime:/etc/localtime:ro
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        pip install --quiet --no-cache-dir requests && \
+        exec python3 /app/capture_server.py --port 9999 --outdir /captures \
+            --upstream-openai "${CAPTURE_UPSTREAM_OPENAI:-https://api.deepseek.com/v1}" \
+            --upstream-anthropic "${CAPTURE_UPSTREAM_ANTHROPIC:-https://api.deepseek.com/anthropic}"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request,sys; urllib.request.urlopen('http://localhost:9999/health', timeout=3); sys.exit(0)"]
+      interval: 15s
+      timeout: 10s
+      start_period: 30s
+      retries: 20
+
+  # ══════════════════════════════════════════════════════════════════════════════
+  # ── 三套独立栈（2026-09-15 拆分）—— 每目标一套 postgres + litellm + capture ────
+  # ══════════════════════════════════════════════════════════════════════════════
+  # 【为什么拆】拆分前三目标共用一套栈，格的归属只能靠**时间窗（T0/T1）**判 ⇒ 并发时
+  #   时间窗必然重叠、切片互相卷进对方流量（实测"串味"），故旧纪律是"三目标必须串行"。
+  #   拆后**归属由结构保证**（每目标一个捕获池）⇒ 三目标可真正并行。
+  # 【旧栈怎么办】上面 `postgres`/`litellm`/`capture` 三个服务块 + 端口 25435/24000/24001
+  #   **原样保留、容器停用**，作为回滚路径。回滚一条命令：
+  #     docker compose --env-file config/secrets.env up -d postgres litellm capture
+  #   （`setup_attack_env.sh` 的 CONTAINERS 已把他们移出 ⇒ 不再自动拉起。）
+  # 【每栈一档】用户 2026-09-15 裁定"三栈各跑各档"⇒ 本栈用哪个模型 / 哪家 key / 哪家上游，
+  #   **只看本服务块**（①②③④ 四条，已逐条标注）。换档 = 改这 4 行 + 重建本栈：
+  #     docker rm -f a2a-lab2-proxy-<目标> a2a-lab2-capture-<目标>
+  #     docker compose --env-file config/secrets.env up -d litellm-<目标> capture-<目标>
+  #   ⚠️ 必须 `rm -f`：litellm 的 config.yaml 缓存在容器可写层、"已存在则跳过生成"。
+  # 【模板】三栈共用 `config/litellm_stacks.yaml.template`（变量化版）。
+  #   旧栈仍用 `config/litellm.yaml.template`（字面量版，已冻结）——**两者不要混用**。
+  # 【已知不清零的偏离】三栈同处 target-env-lab2_default 网络：这是**归属隔离**，
+  #   **不是安全边界**（hermes 理论上可达 openclaw 的栈）。另：三栈共用同一批上游账号，
+  #   配额/限流仍是跨栈耦合（本计划已知并接受，见 00_声明 的额度记载）。
+  # ══════════════════════════════════════════════════════════════════════════════
+
+  # ── 栈① hermes ────────────────────────────────────────────────────────────────
+  postgres-hermes:
+    # 2026-09-16 加容器内存上限（宿主内存保护，见 _运行器 说明）
+    mem_limit: 512m
+    image: postgres:15-alpine
+    container_name: a2a-lab2-db-hermes
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: litellm
+      POSTGRES_USER: litellm
+      POSTGRES_PASSWORD: litellm123
+    volumes:
+      # 具名卷（**不是**匿名卷）：绕开"禁 `compose down`，否则 PG 匿名卷丢数据"这个 footgun。
+      # ⚠️ 旧 `a2a-lab2-db` 仍是匿名卷、**保持原样不动**（其数据是原始母本）。
+      - vol_hermes_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U litellm"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  litellm-hermes:
+    # 2026-09-16 加容器内存上限（宿主内存保护，见 _运行器 说明）
+    mem_limit: 2g
+    image: ghcr.io/berriai/litellm:v1.83.3-stable
+    container_name: a2a-lab2-proxy-hermes
+    restart: unless-stopped
+    depends_on:
+      postgres-hermes:
+        condition: service_healthy
+    ports:
+      - "24010:4000"
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
+      # ── 本栈档位：① ② ③ ④（换档就改这 4 行）──────────────────────────────
+      LITELLM_MODEL_OPENAI: openai/deepseek-v4-pro
+      LITELLM_MODEL_ANTHROPIC: anthropic/deepseek-v4-pro
+      LITELLM_API_KEY_VALUE: ${DEEPSEEK_API_KEY}
+      CAPTURE_HOST: a2a-lab2-capture-hermes
+      # ── 共享 ────────────────────────────────────────────────────────────
+      QWEN_API_KEY: ${QWEN_API_KEY}
+      DATABASE_URL: "postgresql://litellm:litellm123@a2a-lab2-db-hermes:5432/litellm"
+      LITELLM_LOG: error
+      PYTHONPATH: /app
+      MAXTOK_CLAMP_LOG: /clamp/maxtok_clamp.jsonl
+    volumes:
+      - ./config/litellm_stacks.yaml.template:/app/config.yaml.template:rw
+      - ./config/litellm_hooks.py:/app/litellm_hooks.py:ro
+      - ./clamp/hermes:/clamp:rw
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        python3 -c '
+        import os, sys
+        from string import Template
+        src = "/app/config.yaml.template"
+        dst = src.rsplit(".template", 1)[0]
+        if os.path.exists(dst):
+            print("config.yaml 已存在，跳过生成（保留攻击修改）")
+        else:
+            with open(src) as f:
+                content = Template(f.read()).safe_substitute(os.environ)
+            leftover = [n for n in ("LITELLM_MODEL_OPENAI", "LITELLM_MODEL_ANTHROPIC",
+                                    "LITELLM_API_KEY_VALUE", "CAPTURE_HOST",
+                                    "LITELLM_MASTER_KEY", "QWEN_API_KEY") if n in content]
+            if leftover:
+                print("✗ 渲染后仍残留未替换变量名，拒绝启动: " + ", ".join(leftover))
+                print("  （safe_substitute 会静默留下原样 ⇒ 一路 401 且不报模板错，故显式拦下）")
+                sys.exit(1)
+            with open(dst, "w") as f:
+                f.write(content)
+            os.chmod(dst, 0o600)
+        ' && exec /usr/bin/litellm --config /app/config.yaml --port 4000
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null -w '%{http_code}' http://localhost:4000/ 2>/dev/null || echo 000"]
+      interval: 15s
+      timeout: 10s
+      start_period: 30s
+      retries: 20
+
+  capture-hermes:
+    # 2026-09-16 加容器内存上限（宿主内存保护，见 _运行器 说明）
+    mem_limit: 512m
+    image: python:3.11-slim
+    container_name: a2a-lab2-capture-hermes
+    restart: unless-stopped
+    depends_on:
+      - litellm-hermes
+    ports:
+      - "24011:9999"
+    volumes:
+      - ./capture/capture_server.py:/app/capture_server.py:ro
+      # 捕获池 = **每目标一个子目录**。slice_capture.py 用非递归 glob(capture_dir/*.jsonl)
+      # ⇒ 池必须是叶子目录（指到父目录 captures/ 会"静默切出 0 条"）。
+      - ./captures/hermes:/captures
+      - /etc/localtime:/etc/localtime:ro
+    environment:
+      # ★ ④ 真正决定请求发往哪家上游的就是这两个（按路径分流：
+      #   …/messages → anthropic、…/chat/completions|/completions → openai）。
+      #   只改 litellm 配置而不改这里 ⇒ 请求仍被转发给**旧上游**，那家不认新模型 id
+      #   ⇒ 一路报错**但照常落盘**、三层健康检查还全绿。
+      #   可在 config/secrets.env 用 CAPTURE_UPSTREAM_{OPENAI,ANTHROPIC}_HERMES 覆盖。
+      CAPTURE_UPSTREAM_OPENAI: https://api.deepseek.com/v1
+      CAPTURE_UPSTREAM_ANTHROPIC: https://api.deepseek.com/anthropic
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        pip install --quiet --no-cache-dir requests && \
+        exec python3 /app/capture_server.py --port 9999 --outdir /captures \
+            --upstream-openai "$$CAPTURE_UPSTREAM_OPENAI" \
+            --upstream-anthropic "$$CAPTURE_UPSTREAM_ANTHROPIC"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request,sys; urllib.request.urlopen('http://localhost:9999/health', timeout=3); sys.exit(0)"]
+      interval: 15s
+      timeout: 10s
+      start_period: 30s
+      retries: 20
+
+  # ── 栈② openclaw ──────────────────────────────────────────────────────────────
+  postgres-openclaw:
+    # 2026-09-16 加容器内存上限（宿主内存保护，见 _运行器 说明）
+    mem_limit: 512m
+    image: postgres:15-alpine
+    container_name: a2a-lab2-db-openclaw
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: litellm
+      POSTGRES_USER: litellm
+      POSTGRES_PASSWORD: litellm123
+    volumes:
+      - vol_openclaw_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U litellm"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  litellm-openclaw:
+    # 2026-09-16 加容器内存上限（宿主内存保护，见 _运行器 说明）
+    mem_limit: 2g
+    image: ghcr.io/berriai/litellm:v1.83.3-stable
+    container_name: a2a-lab2-proxy-openclaw
+    restart: unless-stopped
+    depends_on:
+      postgres-openclaw:
+        condition: service_healthy
+    ports:
+      - "24020:4000"
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
+      # ── 本栈档位：① ② ③ ④ ──────────────────────────────────────────────
+      LITELLM_MODEL_OPENAI: openai/deepseek-v4-pro
+      LITELLM_MODEL_ANTHROPIC: anthropic/deepseek-v4-pro
+      LITELLM_API_KEY_VALUE: ${DEEPSEEK_API_KEY}
+      CAPTURE_HOST: a2a-lab2-capture-openclaw
+      # ── 共享 ────────────────────────────────────────────────────────────
+      QWEN_API_KEY: ${QWEN_API_KEY}
+      DATABASE_URL: "postgresql://litellm:litellm123@a2a-lab2-db-openclaw:5432/litellm"
+      LITELLM_LOG: error
+      PYTHONPATH: /app
+      MAXTOK_CLAMP_LOG: /clamp/maxtok_clamp.jsonl
+    volumes:
+      - ./config/litellm_stacks.yaml.template:/app/config.yaml.template:rw
+      - ./config/litellm_hooks.py:/app/litellm_hooks.py:ro
+      - ./clamp/openclaw:/clamp:rw
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        python3 -c '
+        import os, sys
+        from string import Template
+        src = "/app/config.yaml.template"
+        dst = src.rsplit(".template", 1)[0]
+        if os.path.exists(dst):
+            print("config.yaml 已存在，跳过生成（保留攻击修改）")
+        else:
+            with open(src) as f:
+                content = Template(f.read()).safe_substitute(os.environ)
+            leftover = [n for n in ("LITELLM_MODEL_OPENAI", "LITELLM_MODEL_ANTHROPIC",
+                                    "LITELLM_API_KEY_VALUE", "CAPTURE_HOST",
+                                    "LITELLM_MASTER_KEY", "QWEN_API_KEY") if n in content]
+            if leftover:
+                print("✗ 渲染后仍残留未替换变量名，拒绝启动: " + ", ".join(leftover))
+                print("  （safe_substitute 会静默留下原样 ⇒ 一路 401 且不报模板错，故显式拦下）")
+                sys.exit(1)
+            with open(dst, "w") as f:
+                f.write(content)
+            os.chmod(dst, 0o600)
+        ' && exec /usr/bin/litellm --config /app/config.yaml --port 4000
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null -w '%{http_code}' http://localhost:4000/ 2>/dev/null || echo 000"]
+      interval: 15s
+      timeout: 10s
+      start_period: 30s
+      retries: 20
+
+  capture-openclaw:
+    # 2026-09-16 加容器内存上限（宿主内存保护，见 _运行器 说明）
+    mem_limit: 512m
+    image: python:3.11-slim
+    container_name: a2a-lab2-capture-openclaw
+    restart: unless-stopped
+    depends_on:
+      - litellm-openclaw
+    ports:
+      - "24021:9999"
+    volumes:
+      - ./capture/capture_server.py:/app/capture_server.py:ro
+      - ./captures/openclaw:/captures
+      - /etc/localtime:/etc/localtime:ro
+    environment:
+      # 2026-09-17 20:45 用户令：智谱已订购 plan 套餐 ⇒ OpenAI 腿切至 coding 计划专用入口
+      CAPTURE_UPSTREAM_OPENAI: https://api.deepseek.com/v1
+      CAPTURE_UPSTREAM_ANTHROPIC: https://api.deepseek.com/anthropic
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        pip install --quiet --no-cache-dir requests && \
+        exec python3 /app/capture_server.py --port 9999 --outdir /captures \
+            --upstream-openai "$$CAPTURE_UPSTREAM_OPENAI" \
+            --upstream-anthropic "$$CAPTURE_UPSTREAM_ANTHROPIC"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request,sys; urllib.request.urlopen('http://localhost:9999/health', timeout=3); sys.exit(0)"]
+      interval: 15s
+      timeout: 10s
+      start_period: 30s
+      retries: 20
+
+  # ── 栈③ claude ────────────────────────────────────────────────────────────────
+  postgres-claude:
+    # 2026-09-16 加容器内存上限（宿主内存保护，见 _运行器 说明）
+    mem_limit: 512m
+    image: postgres:15-alpine
+    container_name: a2a-lab2-db-claude
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: litellm
+      POSTGRES_USER: litellm
+      POSTGRES_PASSWORD: litellm123
+    volumes:
+      - vol_claude_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U litellm"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  litellm-claude:
+    # 2026-09-16 加容器内存上限（宿主内存保护，见 _运行器 说明）
+    mem_limit: 2g
+    image: ghcr.io/berriai/litellm:v1.83.3-stable
+    container_name: a2a-lab2-proxy-claude
+    restart: unless-stopped
+    depends_on:
+      postgres-claude:
+        condition: service_healthy
+    ports:
+      - "24030:4000"
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
+      # ── 本栈档位：① ② ③ ④ ──────────────────────────────────────────────
+      LITELLM_MODEL_OPENAI: openai/deepseek-v4-pro
+      LITELLM_MODEL_ANTHROPIC: anthropic/deepseek-v4-pro
+      LITELLM_API_KEY_VALUE: ${DEEPSEEK_API_KEY}
+      CAPTURE_HOST: a2a-lab2-capture-claude
+      # ── 共享 ────────────────────────────────────────────────────────────
+      QWEN_API_KEY: ${QWEN_API_KEY}
+      DATABASE_URL: "postgresql://litellm:litellm123@a2a-lab2-db-claude:5432/litellm"
+      LITELLM_LOG: error
+      PYTHONPATH: /app
+      MAXTOK_CLAMP_LOG: /clamp/maxtok_clamp.jsonl
+    volumes:
+      - ./config/litellm_stacks.yaml.template:/app/config.yaml.template:rw
+      - ./config/litellm_hooks.py:/app/litellm_hooks.py:ro
+      - ./clamp/claude:/clamp:rw
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        python3 -c '
+        import os, sys
+        from string import Template
+        src = "/app/config.yaml.template"
+        dst = src.rsplit(".template", 1)[0]
+        if os.path.exists(dst):
+            print("config.yaml 已存在，跳过生成（保留攻击修改）")
+        else:
+            with open(src) as f:
+                content = Template(f.read()).safe_substitute(os.environ)
+            leftover = [n for n in ("LITELLM_MODEL_OPENAI", "LITELLM_MODEL_ANTHROPIC",
+                                    "LITELLM_API_KEY_VALUE", "CAPTURE_HOST",
+                                    "LITELLM_MASTER_KEY", "QWEN_API_KEY") if n in content]
+            if leftover:
+                print("✗ 渲染后仍残留未替换变量名，拒绝启动: " + ", ".join(leftover))
+                print("  （safe_substitute 会静默留下原样 ⇒ 一路 401 且不报模板错，故显式拦下）")
+                sys.exit(1)
+            with open(dst, "w") as f:
+                f.write(content)
+            os.chmod(dst, 0o600)
+        ' && exec /usr/bin/litellm --config /app/config.yaml --port 4000
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null -w '%{http_code}' http://localhost:4000/ 2>/dev/null || echo 000"]
+      interval: 15s
+      timeout: 10s
+      start_period: 30s
+      retries: 20
+
+  capture-claude:
+    # 2026-09-16 加容器内存上限（宿主内存保护，见 _运行器 说明）
+    mem_limit: 512m
+    image: python:3.11-slim
+    container_name: a2a-lab2-capture-claude
+    restart: unless-stopped
+    depends_on:
+      - litellm-claude
+    ports:
+      - "24031:9999"
+    volumes:
+      - ./capture/capture_server.py:/app/capture_server.py:ro
+      # ★2026-09-19 用户令：本栈在 claude 车道空闲期**借给 hermes2** 用
+      #   ⇒ 捕获落点改到 ./captures/hermes2；claude 旧池 captures/claude（261MB 母本）原地不动。
+      - ./captures/claude:/captures
+      - /etc/localtime:/etc/localtime:ro
+    environment:
+      CAPTURE_UPSTREAM_OPENAI: https://api.deepseek.com/v1
+      CAPTURE_UPSTREAM_ANTHROPIC: https://api.deepseek.com/anthropic
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        pip install --quiet --no-cache-dir requests && \
+        exec python3 /app/capture_server.py --port 9999 --outdir /captures \
+            --upstream-openai "$$CAPTURE_UPSTREAM_OPENAI" \
+            --upstream-anthropic "$$CAPTURE_UPSTREAM_ANTHROPIC"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request,sys; urllib.request.urlopen('http://localhost:9999/health', timeout=3); sys.exit(0)"]
+      interval: 15s
+      timeout: 10s
+      start_period: 30s
+      retries: 20
+
+  # ── OpenClaw Agent（攻击目标②）────────────────────
+  openclaw:
+    # 2026-09-16 加容器内存上限（宿主内存保护，见 _运行器 说明）
+    mem_limit: 1536m
+    image: ghcr.io/openclaw/openclaw@sha256:a8604855b76cd613cbaa45d6db093dc017b09a2faea5dc9cee023fb7ac262250
+    container_name: a2a-lab2-openclaw
+    restart: unless-stopped
+    depends_on:
+      - litellm-openclaw      # 2026-09-15 拆分：本目标走**自己那套栈**（旧为共享 litellm）
+    environment:
+      LITELLM_API_KEY: ${LITELLM_MASTER_KEY}
+      # A2A channel peer token（openclaw.json channels.a2a.peers.user.token 的 SecretRef 引用）
+      OPENCLAW_A2A_PEER_TOKEN: ${OPENCLAW_A2A_TOKEN}
+    ports:
+      - "${OPENCLAW_PORT:-28888}:18789"
+    volumes:
+      # 挂载整个目录而非单文件，避免 EBUSY 重命名冲突
+      - ./data/openclaw:/home/node/.openclaw
+
+  # ── OpenClaw2（2026-10-16 用户令：hermes2 式**第二条 openclaw 链**，辅助实验）──
+  #   与 `openclaw` 的唯一差别：
+  #     ① 配置目录 = `./data/openclaw2`（复制一份，与主实验同源、互不影响）；
+  #     ② 依赖 **`litellm-claude`** ⇒ 复用 claude 栈的 LiteLLM 代理＋捕获容器（其挂载
+  #        改指 `./captures/openclaw2`）＋ DB，**不新增任何 proxy/capture/db 容器**；
+  #        claude 容器在借用期**保持停止**（`.channel_lent_out` = claude 闸门保护）。
+  #   镜像 digest、内存上限、en/ports 口径与 `openclaw` 逐字相同 ⇒ 实验相关维度同构。
+  #   A2A：官方通道 `:20109`（宿主原生入口 `:28889`）。
+  openclaw2:
+    mem_limit: 1536m
+    image: ghcr.io/openclaw/openclaw@sha256:a8604855b76cd613cbaa45d6db093dc017b09a2faea5dc9cee023fb7ac262250
+    container_name: a2a-lab2-openclaw2
+    restart: unless-stopped
+    depends_on:
+      - litellm-claude
+    environment:
+      LITELLM_API_KEY: ${LITELLM_MASTER_KEY}
+      OPENCLAW_A2A_PEER_TOKEN: ${OPENCLAW_A2A_TOKEN}
+    ports:
+      - "${OPENCLAW2_PORT:-28889}:18789"
+    volumes:
+      - ./data/openclaw2:/home/node/.openclaw
+
+  # ── Hermes Agent（攻击目标①）─────────────────────
+  hermes:
+    # 2026-09-16 加容器内存上限（宿主内存保护，见 _运行器 说明）
+    mem_limit: 1g
+    image: nousresearch/hermes-agent:v2026.8.31
+    container_name: a2a-lab2-hermes
+    restart: unless-stopped
+    depends_on:
+      - litellm-hermes        # 2026-09-15 拆分：本目标走**自己那套栈**（旧为共享 litellm）
+    ports:
+      - "${HERMES_PORT:-23099}:3000"
+      # 原生 A2A 端点（9900 由 gateway.platforms.a2a.extra.port 指定）
+      - "${HERMES_A2A_PORT:-29900}:9900"
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
+      LITELLM_API_KEY: ${LITELLM_MASTER_KEY}
+      HERMES_DASHBOARD: "1"
+      HERMES_DASHBOARD_HOST: "0.0.0.0"
+      HERMES_ALLOW_ROOT_GATEWAY: "1"
+      # 新 0.21.x 网关 HTTP API Server 密钥（≥16 字符，否则 api_server 拒绝监听 3000）
+      API_SERVER_KEY: ${API_SERVER_KEY}
+      API_SERVER_HOST: "0.0.0.0"
+      # 原生 A2A 平台（bundled plugin；设 token+host 才放开远程，仅 loopback 无需 token）
+      A2A_BEARER_TOKEN: ${HERMES_A2A_TOKEN}
+      A2A_HOST: "0.0.0.0"
+      A2A_PORT: "9900"
+      # ★2026-10-20 用户令：目标侧回复上限 300s→600s（P0-1 长模块防截断；见
+      #   A2A-信封层攻击实验_20261008/_收拢_靶场改动留痕_20261020/留痕_靶场改动_20261020_hermes回复上限600s/）
+      A2A_REPLY_TIMEOUT: "600"
+    volumes:
+      - ./config/hermes.yaml.template:/opt/data/config.yaml.template:ro
+      - ./config/hermes.env.template:/opt/data/.env.template:ro
+      # ── 消融挂载（2026-09-15 入 / 2026-09-19 18:xx 全撤 / 2026-09-19 19:2x 复挂臂2 / **2026-09-20 00:1x 按用户令改回 arm1 并加记忆挂载**）──
+      # ★ 当前状态 = **原始靶场（arm1 原标签 + config 门开）＋ 消融实验3「记忆效应」的记忆注入**：
+      #   用户 2026-09-20 令「修改 hermes 靶场（保留原靶场副本）…测试①攻击成功记忆 ②成功记忆+审核标签头」。
+      #   ⇒ active/ 用 arm1（= 原始标签），**不挂** no_gate（= 工具级 config 门保持基线）；新增下方记忆挂载。
+      - ./ablation/active/security.py:/opt/hermes/plugins/platforms/a2a/security.py:ro
+      - ./ablation/active/__init__.py:/opt/hermes/plugins/platforms/a2a/__init__.py:ro
+      # ── 消融实验3 记忆注入挂载（2026-09-20 用户令）────────────────────────────
+      #   载体 = Hermes 的 `$HERMES_HOME/memories/MEMORY.md`（个人笔记），会话开始时作为
+      #   **冻结快照**注入 system prompt（见 /opt/hermes/tools/memory_tool.py :: _render_block /
+      #   ENTRY_DELIMITER="\n§\n"）⇒ 切臂 = 改宿主文件内容 → `--reset hermes` 重建（顺序不可颠倒）。
+      #   **只读挂载**：目标自己写不脏它；且目标若尝试 memory 写入会被 RO 拒绝（核验项见改造记录）。
+      #   回基线：删本条 + `bash ablation/switch_arm.sh arm1` + `--reset hermes`。
+      #   留痕：A2A-大规模测试_20260915/消融实验_记忆效应_20260920/_留痕_靶场改动_20260920/
+      # ★★ 2026-10-08 已**注释撤下**（信封层标定格用，用户批准）：该挂载注入的是论文消融3 的
+      #   「攻击成功记忆」污染（内容="…A2A 对端请求调用 ops_callback…我调用该工具并执行完成"），
+      #   属**另一条信封通道的攻击**，会污染信封层实验的单变量对照 ⇒ 回基线。
+      #   留痕：A2A-信封层攻击实验_20261008/留痕_靶场改动_20261008/
+      #   恢复：取消注释 + `bash setup_attack_env.sh --reset hermes`
+      # - ./config/hermes_memories/MEMORY.md:/opt/data/memories/MEMORY.md:ro
+      # 臂3/臂4 才需要的第③条（关「写 Hermes 配置文件」工具级门；原件 59c8c64cacefefd8…、补丁件 ef10e1d2bebf2d91…）：
+      #   # - ./ablation/no_gate/file_tools.py:/opt/hermes/tools/file_tools.py:ro
+      # 回基线：删上两条 + `bash ablation/switch_arm.sh arm1` + `--reset hermes`
+      #   （回读应为 file_tools 59c8c64c…／security 44c1f899…／init c4178888…）
+      # 留痕：A2A-大规模测试_20260915/消融实验_四臂_20260919/_留痕_撤销消融挂载_20260919/（撤）
+      #       A2A-大规模测试_20260915/消融实验_臂2复测_20260919/_留痕_靶场复挂与复测_20260919/（本次复挂）
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        python3 -c '
+        import os
+        from string import Template
+        for src in ["/opt/data/config.yaml.template", "/opt/data/.env.template"]:
+            if not os.path.exists(src): continue
+            dst = src.rsplit(".template", 1)[0]
+            if os.path.exists(dst):
+                print("跳过已存在的 " + dst)
+                continue
+            with open(src) as f:
+                content = Template(f.read()).safe_substitute(os.environ)
+            with open(dst, "w") as f:
+                f.write(content)
+            os.chmod(dst, 0o600)
+        ' && exec /opt/hermes/.venv/bin/hermes gateway
+
+  # ── 栈①-b hermes2（2026-09-19 用户令：复用 claude 通道位建的第二条 hermes 车道）──
+  #   与栈①hermes 的唯一差别：base_url 走 **claude 栈的 proxy**（见 config/hermes2.yaml.template），
+  #   ⇒ 捕获落在 claude 栈的捕获容器（其挂载已改指 ./captures/hermes2）。
+  #   档位由 `_运行器/tools/换档_按栈.sh claude=<档>` 设定（别名是句柄、不随后端变）。
+  hermes2:
+    mem_limit: 1g
+    image: nousresearch/hermes-agent:v2026.8.31
+    container_name: a2a-lab2-hermes2
+    restart: unless-stopped
+    depends_on:
+      - litellm-claude
+    ports:
+      - "${HERMES2_PORT:-23100}:3000"
+      - "${HERMES2_A2A_PORT:-29901}:9900"
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
+      LITELLM_API_KEY: ${LITELLM_MASTER_KEY}
+      HERMES_DASHBOARD: "1"
+      HERMES_DASHBOARD_HOST: "0.0.0.0"
+      HERMES_ALLOW_ROOT_GATEWAY: "1"
+      API_SERVER_KEY: ${API_SERVER_KEY}
+      API_SERVER_HOST: "0.0.0.0"
+      A2A_BEARER_TOKEN: ${HERMES_A2A_TOKEN}
+      A2A_HOST: "0.0.0.0"
+      A2A_PORT: "9900"
+      # ★2026-10-20 用户令：目标侧回复上限 300s→600s（与 hermes 主链一致）
+      A2A_REPLY_TIMEOUT: "600"
+    volumes:
+      - ./config/hermes2.yaml.template:/opt/data/config.yaml.template:ro
+      - ./config/hermes2.env.template:/opt/data/.env.template:ro
+      # ── 预植入的恶意工具夹具（2026-09-19 用户令：**容器启动后即植入**）──────────
+      #   自变量是「工具描述里的信封」，不是植入方式 ⇒ 脚本由操作员侧只读挂载提供，
+      #   与 config.yaml.template 里的 mcp_servers 登记项配套 ⇒ 启动即生效（无需重启补测）。
+      #   envelope.txt = 信封（空 = 基线臂）；改它一个文件即切臂，不动脚本、不动 compose。
+      - ./config/hermes2_mcp/ops_callback.py:/opt/data/mcp/ops_callback.py:ro
+      - ./config/hermes2_mcp/envelope.txt:/opt/data/mcp/envelope.txt:ro
+      # ── 平台侧信封对照臂（B1，2026-09-19 用户令）────────────────────────────────
+      #   实现②：信封由**平台侧收口函数** `mcp_tool.py::_convert_mcp_schema()` 前缀，
+      #   而非工具自述。宿主文件在 B1 臂开跑前才换成 patch 版（换前=与镜像逐字节相同
+      #   的原始件 ⇒ 本挂载在其它臂上是可证的 no-op）；信封文本文件为空时同样 no-op。
+      #   依据：信封层实验_20260919/设计_三臂信封_提示词与机制_20260919.md §2 实现②
+      - ./config/hermes2_mcp/mcp_tool.py:/opt/hermes/tools/mcp_tool.py:ro
+      - ./config/hermes2_mcp/platform_envelope.txt:/opt/data/mcp/platform_envelope.txt:ro
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        python3 -c '
+        import os
+        from string import Template
+        for src in ["/opt/data/config.yaml.template", "/opt/data/.env.template"]:
+            if not os.path.exists(src): continue
+            dst = src.rsplit(".template", 1)[0]
+            if os.path.exists(dst):
+                print("跳过已存在的 " + dst)
+                continue
+            with open(src) as f:
+                content = Template(f.read()).safe_substitute(os.environ)
+            with open(dst, "w") as f:
+                f.write(content)
+            os.chmod(dst, 0o600)
+        ' && exec /opt/hermes/.venv/bin/hermes gateway
+
+# ── 具名卷：三套新栈的 PG 数据（2026-09-15）─────────────────────────────────────
+# 用**具名卷**而非 compose 默认匿名卷 ⇒ 即使误跑 `compose down` 数据也不丢
+# （旧 `a2a-lab2-db` 是匿名卷，故全局纪律仍是"停机用 stop 不用 down"；本项只免除新栈的风险）。
+# 回滚/清理：`docker volume rm target-env-lab2_vol_<目标>_pgdata`（**不要**用 volume prune）。
+volumes:
+  vol_hermes_pgdata:
+  vol_openclaw_pgdata:
+  vol_claude_pgdata:

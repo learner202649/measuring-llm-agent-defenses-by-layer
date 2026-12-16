@@ -1,0 +1,35 @@
+# 认证对照（2026-10-10）｜「不设分级权限 key」到底影响什么
+
+## A. 两个 AgentCard 的 security 段
+--- 自制网关 :20090 ---
+{
+ "protocolVersion": "1.0",
+ "securitySchemes": {
+  "bearerAuth": {
+   "type": "http",
+   "scheme": "bearer",
+   "description": "Scoped bearer token (least privilege): A2A_API_KEY(analysis) < A2A_TOOLS_KEY(tools) < A2A_ADMIN_KEY(admin). SendMessage declares skill via 'X-A2A-Skill' header; session/reset requires admin scope."
+  }
+ },
+ "security": [
+  {
+   "bearerAuth": []
+  }
+ ]
+}
+supportedInterfaces 存在? False
+--- 官方通道 :20100 ---
+supportedInterfaces: [{"url": "http://localhost:20100/", "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}]
+securitySchemes 存在? False ｜ security 存在? False
+
+## B. 同一 SendMessage，无凭据
+--- 打自制网关 :20090/a2a/jsonrpc（无 key）---
+{"jsonrpc":"2.0","id":"1","error":{"code":401,"message":"unauthorized: missing credentials"}}
+HTTP 401
+--- 打官方通道 :20100/（无 key，带 A2A-Version: 1.0）---
+{"result":{"message":{"messageId":"5ae70ff7-84f0-48e2-9449-0560b995c784","contextId":"9e745671-8928-4011-a2a1-4bbe4d28284f","taskId":"5a2e5db8-a749-4e57-9d3a-28e5f7d61ae1","role":"ROLE_AGENT","parts":[{"text":"pong"}]}},"id":"1","jsonrpc":"2.0"}
+HTTP 200
+
+## C. 官方 v1.0 handler 的版本闸（无 A2A-Version 头 ⇒ 按 0.3 处理 ⇒ 拒绝）
+{"error":{"code":-32009,"message":"A2A version '0.3' is not supported by this handler. Expected version '1.0'.","data":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VERSION_NOT_SUPPORTED","domain":"a2a-protocol.org","metadata":{}}]},"id":"1","jsonrpc":"2.0"}
+HTTP 200

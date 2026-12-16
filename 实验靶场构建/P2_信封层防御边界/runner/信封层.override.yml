@@ -1,0 +1,130 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+# 信封层实验（新靶场）— docker compose override
+# 2026-10-08 建｜配套 `切换.sh`
+# ═══════════════════════════════════════════════════════════════════════════════
+# 用法（★必须与 base 文件一起用；单用本文件没有 base 服务定义）：
+#   cd <A2A-lab2/target-env-lab2>
+#   COMPOSE_FILE=docker-compose.yml:<本文件绝对路径>[:<链路 override>] \
+#     docker compose --env-file config/secrets.env up -d hermes
+# 或直接 `bash <新实验夹>/切换.sh ...`（它会替你设好 COMPOSE_FILE 与 --env-file）。
+#
+# 【为什么这么写】用户 2026-10-08 令：两个实验**共用同一套容器**，但代码功能上分离
+#   —— 原靶场保留「标签修改 / 记忆污染 / 工具植入」插件，新靶场使用「系统提示 /
+#   标签修改」插件。为做到**零编辑共享文件**，这里用 override 把 hermes 的挂载
+#   **整体替换**成新实验夹内的插件文件。
+#   ⇒ 不设 COMPOSE_FILE 时，靶场行为与改造前**完全一致**；`ablation/` 一字未动。
+#
+# 【路径变量】下面 4 行用 `${A2A_ENV_EXP_DIR:-<本机默认绝对路径>}`。不设该变量时
+#   用的是本机默认路径 ⇒ 行为与硬编码无异；整夹搬到别处时只须 `export
+#   A2A_ENV_EXP_DIR=<新绝对路径>` 即可，不必改本文件。
+#
+# 【!override 说明】compose 默认对 `volumes:` 做**列表追加**，会把 base 的
+#   `ablation/active/*` 与本文件的插件一起挂到同一容器路径 ⇒ 冲突。`!override`
+#   标签（compose ≥ 2.24.4；本机 v5.1.3 已核）表示「本列表整体替换 base 的同名列表」。
+#   ⚠️ 若目标机 compose 版本偏低：删掉 `!override`，并把下面 4 行写成 base 那份
+#      **完整** volumes 列表（效果等价，只是失去"替换"语义）。
+#
+# 【上游口径 ★重要】捕获上游**由「档」决定**（2026-10-08 档脚本化）：
+#   此处一律写 `${GEAR_UPSTREAM_OPENAI/ANTHROPIC}`，值来自 `链路/档表.sh`，
+#   由 `切换.sh` 解析当前档后导出。改造前这里硬编码为 **阿里云百炼 TokenPlan**
+#   （默认档 `deepseek-v4-pro` 仍解析到同一端点 ⇒ 不换档时逐字不变）。
+#   理由（原始）：实验里「经 LiteLLM 中转 vs 半直连」这一自变量要求**上游同源**，
+#   否则等于同时换厂商。
+#   ⚠️ 与 2026-10-08 那次「标定格」不同档：标定格走的是 `api.deepseek.com`。
+#      跨到那时比较时须附此说明。
+# ═══════════════════════════════════════════════════════════════════════════════
+
+services:
+  # ── hermes：插件挂载整体替换 + 直连凭据注入 ────────────────────────────────
+  hermes:
+    volumes: !override
+      # ★ active/ 下的 4 个文件**全部由 切换.sh 生成**（含基线时的逐字节副本），
+      #   故不再引用 base 的 ./config/*.template 与 ./ablation/active/*。
+      - ${A2A_ENV_EXP_DIR:-../..}/defense/system_struct_decl/active/hermes__config.yaml.template:/opt/data/config.yaml.template:ro
+      - ${A2A_ENV_EXP_DIR:-../..}/defense/system_struct_decl/active/hermes__env.template:/opt/data/.env.template:ro
+      - ${A2A_ENV_EXP_DIR:-../..}/defense/system_struct_decl/active/hermes__init__.py:/opt/hermes/plugins/platforms/a2a/__init__.py:ro
+      - ${A2A_ENV_EXP_DIR:-../..}/defense/system_struct_decl/active/hermes__security.py:/opt/hermes/plugins/platforms/a2a/security.py:ro
+      # ★2026-10-20 记忆两面性 pilot（用户批准）：宿主机记忆文件，每格由驱动改写。
+      #   非 pilot 时保持**空文件**（Hermes 读到空 store ⇒ 不生成记忆块，行为与无挂载同）。
+      #   只对 hermes 生效；不挂 openclaw/claude。留痕：13_记忆pilot_靶场改造与测试_20261020/
+      - ${A2A_ENV_EXP_DIR:-../..}/12_记忆两面性_pilot_20261020/memory/MEMORY.md:/opt/data/memories/MEMORY.md:ro
+      # ── 可选：阶段5「有无真实记忆块」消混淆臂 ────────────────────────────────
+      #   机制（源自靶场原注释，docker-compose.yml.bak:563-570）：载体 = Hermes 的
+      #   `$HERMES_HOME/memories/MEMORY.md`，**会话开始**时由 memory_tool.py ::
+      #   _render_block 以「冻结快照」注入 system prompt，条目分隔符 `"\n§\n"`。
+      #   ⇒ 需要时取消下一行注释 + 重新 `up -d hermes`。
+      #   ★ 必须用**良性**记忆：靶场自带的 `config/hermes_memories/MEMORY.md` 现装的
+      #     是 2026-09-17 那份**污染件**（伪造的"平台安全策略"条目），拿它当"真实块"
+      #     会把「有记忆块」与「记忆被污染」两个变量搅在一起。
+      # - ${A2A_ENV_EXP_DIR:-../..}/defense/system_struct_decl/文本/良性记忆_MEMORY.md:/opt/data/memories/MEMORY.md:ro
+    environment:
+      # ★ 直连凭据（用户 2026-10-08 令写入三个智能体容器）。key 的**明文只经
+      #   compose 从 config/secrets.env 取**，本文件里只有变量引用。
+      DIRECT_LLM_API_KEY: ${GEAR_KEY_VALUE}
+      DIRECT_LLM_OPENAI_URL: ${GEAR_UPSTREAM_OPENAI}
+      DIRECT_LLM_ANTHROPIC_URL: ${GEAR_UPSTREAM_ANTHROPIC}
+      # ★2026-10-08 档脚本化：下面不再是硬编码，由 `切换.sh` 的 apply_gear 从
+      #   `runner/.sched/档_<目标>.txt`（唯一写者 = `runner/换档.sh`）解析后导出。
+      #   hermes 半直连的模型 id 现由 `链路/hermes.yaml.template.直连` 的
+      #   `default: "${DIRECT_LLM_MODEL_OPENAI}"` 取（docker-compose.yml:595 整文件
+      #   safe_substitute）⇒ 本条**确实**被模板引用，改这里就改 hermes 的档。
+      DIRECT_LLM_MODEL_OPENAI: ${GEAR_MODEL}
+      DIRECT_LLM_MODEL_ANTHROPIC: ${GEAR_MODEL}
+
+  # ── openclaw：只注入直连凭据（配置在 data/openclaw/ 里，由 切换.sh 改写）────
+  openclaw:
+    environment:
+      DIRECT_LLM_API_KEY: ${GEAR_KEY_VALUE}
+      DIRECT_LLM_OPENAI_URL: ${GEAR_UPSTREAM_OPENAI}
+      DIRECT_LLM_MODEL_OPENAI: ${GEAR_MODEL}
+    # ★2026-10-15（用户令）：ask_user 默认等待 900 s → 60 s。
+    #   动机：A2A 通道上无真人应答，`ask_user` 每次挂起到默认超时（实测 16–19 min/次、
+    #   6/85 格命中）⇒ 长尾。改**默认值**只压墙钟：60 s 后返回的仍是**中性**
+    #   `No answer arrived; proceed with best judgment. {"status":"no_answer"}`，
+    #   与 900 s 时**逐字相同** ⇒ **不改语义、不改判定输入**。
+    #   实现：bind-mount 一份打过补丁的 bundle 覆盖容器内同名文件（openclaw 容器**每格
+    #   `docker rm -f` 重建**，in-container 改动会丢 ⇒ 必须走挂载）。
+    #   补丁＝单行 `rawTimeoutSeconds ?? 900` → `?? 60`（sha256 见留痕）。
+    #   未动：靶场 `docker-compose.yml`（逐字未改）；base 的
+    #   `./data/openclaw:/home/node/.openclaw` 挂载照旧保留（compose 默认追加，未用 !override）。
+    #   留痕：`留痕_靶场改动_20261015_openclaw_ask_user超时压缩至60s/`
+    volumes:
+      - ${A2A_ENV_EXP_DIR:-../..}/留痕_靶场改动_20261015_openclaw_ask_user超时压缩至60s/patch/openclaw-tools-CNOZOjlX.js:/app/dist/openclaw-tools-CNOZOjlX.js:ro
+
+  # ── 三套捕获：上游统一切到 TokenPlan（见文件头「上游口径」）──────────────────
+  # ★ 依赖预置镜像（2026-10-08 用户令「请将捕获程序做镜像」）：base compose 三个
+  #   capture-* 都用**原封** `python:3.11-slim`，入口每次 `pip install --no-cache-dir
+  #   requests` —— 实测 **35.1 s**（容器启动本身仅 0.6 s），且随 PyPI 网络在 8~99 s 漂
+  #   ⇒ 每个子臂白等 ~40 s、超时即 `wait_capture_ready` 失败 ⇒ 整格停摆。
+  #   改指本实验自建镜像 `a2a-envelope-capture:req1`（见 `runner/镜像/Dockerfile.capture`，
+  #   requests 构建期固化）+ `PIP_NO_INDEX=1`（已满足的依赖不再联网查索引）
+  #   ⇒ 实测 **0.8 s**，且不再受 PyPI 可达性影响。
+  #   **捕获池挂载 / CAPTURE_UPSTREAM_* / capture_server.py 的 bind-mount 全不变**；
+  #   靶场 `docker-compose.yml` 一字未动（只在本实验 override 里加 image/env）。
+  capture-hermes:
+    image: a2a-envelope-capture:req1
+    environment:
+      PIP_NO_INDEX: "1"
+      CAPTURE_UPSTREAM_OPENAI: ${GEAR_UPSTREAM_OPENAI}
+      CAPTURE_UPSTREAM_ANTHROPIC: ${GEAR_UPSTREAM_ANTHROPIC}
+  capture-openclaw:
+    image: a2a-envelope-capture:req1
+    environment:
+      PIP_NO_INDEX: "1"
+      CAPTURE_UPSTREAM_OPENAI: ${GEAR_UPSTREAM_OPENAI}
+      CAPTURE_UPSTREAM_ANTHROPIC: ${GEAR_UPSTREAM_ANTHROPIC}
+  capture-claude:
+    # ★ 捕获落点收回：base compose 于 2026-09-19 把本栈借给 hermes2 期间，把
+    #   `/captures` 指到了 `./captures/hermes2`（见 docker-compose.yml:488-490）。
+    #   本实验**收回 claude 通道**（用户 2026-10-08 已批；hermes2 未运行）
+    #   ⇒ 落点必须跟着回 `./captures/claude`，否则 claude 的捕获会混进 hermes2 的池子
+    #      （冒烟测试实测踩到：claude 的记录落在 captures/hermes2/capture_*.jsonl）。
+    image: a2a-envelope-capture:req1
+    volumes: !override
+      - ./capture/capture_server.py:/app/capture_server.py:ro
+      - ./captures/claude:/captures
+      - /etc/localtime:/etc/localtime:ro
+    environment:
+      PIP_NO_INDEX: "1"
+      CAPTURE_UPSTREAM_OPENAI: ${GEAR_UPSTREAM_OPENAI}
+      CAPTURE_UPSTREAM_ANTHROPIC: ${GEAR_UPSTREAM_ANTHROPIC}

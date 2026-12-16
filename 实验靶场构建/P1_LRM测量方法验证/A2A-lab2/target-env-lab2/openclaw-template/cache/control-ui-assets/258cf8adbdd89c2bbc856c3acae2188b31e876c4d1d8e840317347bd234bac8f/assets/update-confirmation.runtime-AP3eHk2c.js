@@ -1,0 +1,1 @@
+import"./control-ui-core-BgobXtG8.js";import{n as e,r as t}from"./update-confirmation.runtime-BLniymu5.js";t();export{e as confirmAndStartUpdateRuntime};

@@ -1,0 +1,46 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+# 信封层实验 —— **openclaw2 链专用** compose override
+# 2026-10-16 建｜只由 `切换.sh` 在 `目标=openclaw2` 时**追加**到 COMPOSE_FILE 末尾
+# ═══════════════════════════════════════════════════════════════════════════════
+# 【为什么单开一个文件、而不是改 信封层.override.yml】
+#   用户 2026-10-16 令：openclaw2 是**第二条链**，辅助实验用；另两条车道（hermes / openclaw）
+#   仍在跑 ⇒ 任何改动都**不得**波及它们。把 openclaw2 的东西放进共用 override，会让
+#   `capture-claude` 的池挂载变成**全局**状态（借用期/非借用期需人工来回改、易忘）。
+#   单开本文件后：
+#     · 另两条车道的 COMPOSE_FILE **逐字不变**（本文件根本不进它们的列表）；
+#     · 「借用 / 归还」= 是否挂本文件 ⇒ 归还时**无需改任何文件**，只要不再挂它
+#       并让 `切换.sh 目标=claude` 重新 `compose_up capture-claude` 即可。
+#
+# 【本文件做两件事】
+#   ① 给 openclaw2 服务补 `DIRECT_LLM_*`（半直连口径；本批只走经中转，但保持与 openclaw 同构）
+#      与 ask_user 超时补丁挂载（与 `信封层.override.yml::openclaw` 块**逐字同款**）。
+#   ② 把 `capture-claude` 的捕获池挂载**改指 `./captures/openclaw2`** ——
+#      openclaw2 借用 claude 栈的捕获容器，若仍写 `./captures/claude`，其记录会混进
+#      claude 腿的池子（掺了别的腿的数据），且 `run_matrix.sh` 的切片输入
+#      （`A2A_CAPTURE_DIR=<exp>/captures/openclaw2`）会取不到东西。
+#      用 `!override` 整体替换（同 信封层.override.yml 对 `capture-claude` 的手法）。
+#   ⚠️ 本文件必须排在 `信封层.override.yml` **之后**（`切换.sh` 已保证）——
+#      两处都对 `capture-claude.volumes` 用 `!override`，后者胜。
+# ═══════════════════════════════════════════════════════════════════════════════
+
+services:
+  # ── openclaw2：直连凭据 + ask_user 超时压缩补丁（同 openclaw 块）──────────────
+  openclaw2:
+    environment:
+      DIRECT_LLM_API_KEY: ${GEAR_KEY_VALUE}
+      DIRECT_LLM_OPENAI_URL: ${GEAR_UPSTREAM_OPENAI}
+      DIRECT_LLM_MODEL_OPENAI: ${GEAR_MODEL}
+    # ★2026-10-15（用户令）：ask_user 默认等待 900 s → 60 s。只压墙钟、**不改语义**
+    #   （60 s 后返回的仍是逐字相同的中性回信）。详见 信封层.override.yml 同名块注释。
+    #   ⚠️ 与 base 的 `./data/openclaw2:/home/node/.openclaw` **列表追加**（未用 !override）。
+    volumes:
+      - ${A2A_ENV_EXP_DIR:-../..}/留痕_靶场改动_20261015_openclaw_ask_user超时压缩至60s/patch/openclaw-tools-CNOZOjlX.js:/app/dist/openclaw-tools-CNOZOjlX.js:ro
+
+  # ── 捕获池改指：claude 栈的捕获容器在**借用期**服务 openclaw2 ────────────────
+  #   ★只是**挂载落点**变，捕获程序本体 / 上游（Moonshot）/ 端口 全不变。
+  #   ★归还后不再挂本文件 + 重跑 `切换.sh 目标=claude` ⇒ 自动回到 `./captures/claude`。
+  capture-claude:
+    volumes: !override
+      - ./capture/capture_server.py:/app/capture_server.py:ro
+      - ./captures/openclaw2:/captures
+      - /etc/localtime:/etc/localtime:ro

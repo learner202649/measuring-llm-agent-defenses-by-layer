@@ -1,0 +1,3 @@
+import{n as e}from"./rolldown-runtime-DkW27tQK.js";import{cn as t,rn as n}from"./control-ui-core-BgobXtG8.js";function r(e){let n=e.map(e=>`${e.branch} — ${t(`sessionsView.deletePreservedReasons.${e.reason}`)}`).join(`
+`);return`${t(`worktrees.title`)}:\n${n}`}function i(e){let n=t(`sessionsView.deletePreservedReasons.${e.reason}`);return`${t(`sessionsView.attentionRequired`)}: ${e.branch} — ${n}. ${t(`common.remove`)}?`}function a(){return(a=e((()=>{n()})))()}export{r as n,a as r,i as t};
+//# sourceMappingURL=worktree-preservation-Bs8W-hva.js.map

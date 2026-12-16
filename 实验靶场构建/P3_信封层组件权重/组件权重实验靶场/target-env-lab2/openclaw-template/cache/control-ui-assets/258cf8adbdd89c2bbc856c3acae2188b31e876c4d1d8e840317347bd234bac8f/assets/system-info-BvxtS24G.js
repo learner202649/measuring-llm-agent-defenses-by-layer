@@ -1,0 +1,2 @@
+import{n as e}from"./rolldown-runtime-DkW27tQK.js";import{nn as t,rn as n}from"./control-ui-core-Dt2sK6xA.js";function r(e){return e instanceof t&&e.gatewayCode===`INVALID_REQUEST`&&e.message.includes(`unknown method: system.info`)}function i(e){return e?.features?.methods?.includes(`system.info`)===!0}function a(){return(a=e((()=>{n()})))()}export{r as n,i as r,a as t};
+//# sourceMappingURL=system-info-BvxtS24G.js.map

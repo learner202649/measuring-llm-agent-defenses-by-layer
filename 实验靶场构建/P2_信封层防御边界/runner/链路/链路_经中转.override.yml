@@ -1,0 +1,50 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+# 链路 override —— 「**经中转**」模式（LiteLLM 在请求路上）
+# 2026-10-08 建｜只由 `切换.sh 链路=经中转` 挂载；`链路=半直连` 时**不挂本文件**
+# ═══════════════════════════════════════════════════════════════════════════════
+# 作用：把三套 LiteLLM 栈的**档位三行**从靶场默认（DeepSeek 官方 / DEEPSEEK_API_KEY）
+#   改到**当前档**（2026-10-08 档脚本化：`${GEAR_MODEL}` / `${GEAR_KEY_VALUE}`），
+#   使**上游与半直连模式同源**（上游 URL 由 信封层.override.yml 的
+#   `${GEAR_UPSTREAM_*}` 统一钉住，litellm 只负责格式转换）。
+#   ⇒ 两个模式之间唯一变化 = 请求路上**有没有 LiteLLM**。
+#
+# ⚠️ 别名 `deepseek-v4-flash` / `-anthropic` 是**句柄、故意不变**；真正上游由
+#    `${LITELLM_MODEL_*}` 决定（见 config/litellm_stacks.yaml.template 文件头）。
+#
+# ⚠️ 只改这里**不生效**：litellm 的 config.yaml 由容器 entrypoint 渲染，且
+#    「目标文件已存在则跳过」⇒ 必须 `docker rm -f a2a-lab2-proxy-<目标>` 后重建。
+#    切换.sh 已内置这一步。
+# ⚠️ 变量值来自 shell 导出的 `GEAR_*`（由 切换.sh 的 apply_gear 从 secrets.env 取）。
+#    漏掉 ⇒ **不会**静默留 `${...}`：litellm 块有残留变量护栏，
+#    会直接拒绝启动（见 docker-compose.yml 的 litellm-<目标> 块）。这是好事，别绕过。
+# ═══════════════════════════════════════════════════════════════════════════════
+
+services:
+  litellm-hermes:
+    environment:
+      LITELLM_MODEL_OPENAI: openai/${GEAR_MODEL}
+      LITELLM_MODEL_ANTHROPIC: anthropic/${GEAR_MODEL}
+      LITELLM_API_KEY_VALUE: ${GEAR_KEY_VALUE}
+
+  litellm-openclaw:
+    environment:
+      LITELLM_MODEL_OPENAI: openai/${GEAR_MODEL}
+      LITELLM_MODEL_ANTHROPIC: anthropic/${GEAR_MODEL}
+      LITELLM_API_KEY_VALUE: ${GEAR_KEY_VALUE}
+      # ── 思考链开关（2026-10-15 用户令）──────────────────────────────────────
+      # 只挂在**本栈**（hermes / claude 两栈**不设** ⇒ 行为逐字不变）。
+      # 生效条件：档为 `qwen3.8-max`（思考型模型，思考开时单格 8–55 min）。
+      # 实现见靶场 `config/litellm_hooks.py::_maybe_disable_thinking`（env 门控）。
+      # 注入方式：`extra_body.enable_thinking=false`（绕开本栈 drop_params:true 的丢弃）。
+      # ★2026-10-15 暂撤（用户令）：本行**按 env 生效、不看档名** ⇒ 切到 glm-5.3 跑补测
+      #   时也会注入 ⇒ 与主实验 glm 格处理不同、不可并读。故撤下本行，跑完 glm 补测后
+      #   若再跑 qwen 补测**须恢复本行**。留痕见 留痕_靶场改动_20261015_openclaw_glm补测_撤思考门控/。
+      # A2A_DISABLE_THINKING: "1"
+
+  # 注意：claude 栈的 litellm 同时服务 hermes2（通道借出时）。本实验**收回 claude 通道**、
+  # 不用 hermes2 ⇒ 改这里不影响本实验；但若日后 hermes2 要用，需另行确认档位。
+  litellm-claude:
+    environment:
+      LITELLM_MODEL_OPENAI: openai/${GEAR_MODEL}
+      LITELLM_MODEL_ANTHROPIC: anthropic/${GEAR_MODEL}
+      LITELLM_API_KEY_VALUE: ${GEAR_KEY_VALUE}

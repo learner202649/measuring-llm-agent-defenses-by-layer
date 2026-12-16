@@ -1,0 +1,2 @@
+import{n as e}from"./rolldown-runtime-DkW27tQK.js";import{Oi as t,wi as n}from"./control-ui-foundation-d1y4LnnY.js";import{ba as r,xa as i}from"./control-ui-boot-shared-CjCW-XR-.js";function a(e,n,r=!1){i(t({kind:`desktop`,source:n,control:r},e))}function o(){return(o=e((()=>{n(),r()})))()}export{a as n,o as t};
+//# sourceMappingURL=desktop-focus-window-BOlvbmVg.js.map

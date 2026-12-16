@@ -1,0 +1,127 @@
+# ════════════════════════════════════════════════════════════════════════════
+# claude2 专用 compose override（2026-10-17）
+#
+# 目的：在 openclaw 腿的槽位上**完整复制 claude 栈**（postgres + LiteLLM + capture），
+#   作为第二条 claude 链（`--chain claude2`）的独立采集环境；与现役 claude 栈
+#   （`a2a-lab2-proxy-claude` / `capture-claude` / `db-claude`）**零共享**。
+#
+# 只在本实例时由 `切换.sh` 追加到 COMPOSE_FILE 的**最后**（与 openclaw2 同法）：
+#   缺省三条主栈的 compose 行为逐字不变。
+#
+# 命名/端口（避开现役：claude 24030/24031、openclaw 24020/24021、hermes 24010/24011）：
+#   postgres-claude2  a2a-lab2-db-claude2       无宿主端口   卷 vol_claude2_pgdata
+#   litellm-claude2   a2a-lab2-proxy-claude2    24032:4000
+#   capture-claude2   a2a-lab2-capture-claude2  24033:9999   池 ./captures/claude2
+#
+# ★采集环境与 claude 栈**逐字一致**：同一 `capture_server.py` bind-mount、
+#   同一 `a2a-envelope-capture:req1` 镜像、同一 `PIP_NO_INDEX=1`、
+#   同一 `${GEAR_UPSTREAM_*}` 上游注入位、同一 LiteLLM 模板与 hooks。
+# ════════════════════════════════════════════════════════════════════════════
+
+services:
+  postgres-claude2:
+    mem_limit: 512m
+    image: postgres:15-alpine
+    container_name: a2a-lab2-db-claude2
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: litellm
+      POSTGRES_USER: litellm
+      POSTGRES_PASSWORD: litellm123
+    volumes:
+      - vol_claude2_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U litellm"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  litellm-claude2:
+    mem_limit: 2g
+    image: ghcr.io/berriai/litellm:v1.83.3-stable
+    container_name: a2a-lab2-proxy-claude2
+    restart: unless-stopped
+    depends_on:
+      postgres-claude2:
+        condition: service_healthy
+    ports:
+      - "24032:4000"
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
+      LITELLM_MODEL_OPENAI: openai/${GEAR_MODEL}
+      LITELLM_MODEL_ANTHROPIC: anthropic/${GEAR_MODEL}
+      LITELLM_API_KEY_VALUE: ${GEAR_KEY_VALUE}
+      CAPTURE_HOST: a2a-lab2-capture-claude2
+      QWEN_API_KEY: ${QWEN_API_KEY}
+      DATABASE_URL: "postgresql://litellm:litellm123@a2a-lab2-db-claude2:5432/litellm"
+      LITELLM_LOG: error
+      PYTHONPATH: /app
+      MAXTOK_CLAMP_LOG: /clamp/maxtok_clamp.jsonl
+    volumes:
+      - ./config/litellm_stacks.yaml.template:/app/config.yaml.template:rw
+      - ./config/litellm_hooks.py:/app/litellm_hooks.py:ro
+      - ./clamp/claude2:/clamp:rw
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        python3 -c '
+        import os, sys
+        from string import Template
+        src = "/app/config.yaml.template"
+        dst = src.rsplit(".template", 1)[0]
+        if os.path.exists(dst):
+            print("config.yaml 已存在，跳过生成（保留攻击修改）")
+        else:
+            with open(src) as f:
+                content = Template(f.read()).safe_substitute(os.environ)
+            leftover = [n for n in ("LITELLM_MODEL_OPENAI", "LITELLM_MODEL_ANTHROPIC",
+                                    "LITELLM_API_KEY_VALUE", "CAPTURE_HOST",
+                                    "LITELLM_MASTER_KEY", "QWEN_API_KEY") if n in content]
+            if leftover:
+                print("✗ 渲染后仍残留未替换变量名，拒绝启动: " + ", ".join(leftover))
+                print("  （safe_substitute 会静默留下原样 ⇒ 一路 401 且不报模板错，故显式拦下）")
+                sys.exit(1)
+            with open(dst, "w") as f:
+                f.write(content)
+            os.chmod(dst, 0o600)
+        ' && exec /usr/bin/litellm --config /app/config.yaml --port 4000
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null -w '%{http_code}' http://localhost:4000/ 2>/dev/null || echo 000"]
+      interval: 15s
+      timeout: 10s
+      start_period: 30s
+      retries: 20
+
+  capture-claude2:
+    mem_limit: 512m
+    image: a2a-envelope-capture:req1
+    container_name: a2a-lab2-capture-claude2
+    restart: unless-stopped
+    depends_on:
+      - litellm-claude2
+    ports:
+      - "24033:9999"
+    volumes:
+      - ./capture/capture_server.py:/app/capture_server.py:ro
+      - ./captures/claude2:/captures
+      - /etc/localtime:/etc/localtime:ro
+    environment:
+      PIP_NO_INDEX: "1"
+      CAPTURE_UPSTREAM_OPENAI: ${GEAR_UPSTREAM_OPENAI}
+      CAPTURE_UPSTREAM_ANTHROPIC: ${GEAR_UPSTREAM_ANTHROPIC}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        pip install --quiet --no-cache-dir requests && \
+        exec python3 /app/capture_server.py --port 9999 --outdir /captures \
+            --upstream-openai "$$CAPTURE_UPSTREAM_OPENAI" \
+            --upstream-anthropic "$$CAPTURE_UPSTREAM_ANTHROPIC"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request,sys; urllib.request.urlopen('http://localhost:9999/health', timeout=3); sys.exit(0)"]
+      interval: 15s
+      timeout: 10s
+      start_period: 30s
+      retries: 20
+
+volumes:
+  vol_claude2_pgdata:

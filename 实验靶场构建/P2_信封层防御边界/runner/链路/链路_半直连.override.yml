@@ -1,0 +1,32 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+# 链路 override —— 「**半直连**」模式（LiteLLM 出列，捕获保留）
+# 2026-10-08 建｜只由 `切换.sh 链路=半直连` 挂载；`链路=经中转` 时**不挂本文件**
+# ═══════════════════════════════════════════════════════════════════════════════
+# 目标链路：容器 ──→ a2a-lab2-capture-<目标>:9999 ──→ **当前档**的上游
+#   （上游 URL 由 信封层.override.yml 的 `${GEAR_UPSTREAM_*}` 给出）
+#
+# 【为什么 openclaw 要在这里换 LITELLM_API_KEY】
+#   openclaw 的 provider 名为 `litellm`，**不在** openclaw 内置的
+#   provider→env 表里（那张表只有 openai / azure-openai-responses / …），
+#   故它只能靠 `agents/main/agent/models.json` 的 `"apiKey": "LITELLM_API_KEY"`
+#   去**按名取环境变量**。base compose 里该变量 = `${LITELLM_MASTER_KEY}`
+#   （认证本地 LiteLLM 用的主密钥）。
+#   ⇒ 半直连时把**这个环境变量的值**换成直连 key 即可 —— 无论 openclaw 是
+#      「按名取 env」还是「auth profile 按名取 env」，改值都生效；
+#      而改 models.json 的字段名则依赖「字段被当作 env 名解析」这一未证假设。
+#   ⇒ 这也是**不**改 models.json 的 apiKey 字段的原因（少改一处、少一个假设）。
+#
+# 【与 信封层.override.yml 的分工】
+#   信封层.override.yml —— 与「链路」无关的：插件挂载、捕获上游、DIRECT_LLM_* 三个变量
+#   本文件            —— **只**表达「这条链路上有没有 LiteLLM」带来的差异
+# ═══════════════════════════════════════════════════════════════════════════════
+
+services:
+  openclaw:
+    environment:
+      # ★ 半直连：openclaw 直连捕获服务器 ⇒ 凭据换成**当前档**的上游直连 key
+      #   （经中转时该变量 = ${LITELLM_MASTER_KEY}，由 base compose 提供，本文件不挂）
+      # ★2026-10-08 档脚本化：原为硬编码 ${TOKENPLAN_API_KEY} ⇒ 换到 kimi/MiniMax 档时
+      #   会把 TokenPlan 的 key 发给 moonshot/minimaxi（401）。现取 `${GEAR_KEY_VALUE}`
+      #   （由 切换.sh 的 apply_gear 按当前档从 secrets.env 取值后导出）。
+      LITELLM_API_KEY: ${GEAR_KEY_VALUE}
