@@ -2,8 +2,7 @@
 
 本公开包对应论文 **Measuring LLM Agent Defenses by Layer: Layer-Resolved Measurement and an Envelope-LLM-Agent Tri-Layer Framework**，包含三阶段实验靶场、判定标准、6,080 格最终结果汇总，以及 **IAA 使用的 360 格原始样例数据**。
 
-- 合并版预印本：arXiv:2610.00392（更新版）
-- 前序阶段预印本：arXiv:2610.37415、arXiv:2611.23844
+- 前序预印本：arXiv:2610.00392、arXiv:2610.37415、arXiv:2611.23844
 - 作者：Yuelin Han
 
 > **禁止使用声明 / Prohibited Use**
@@ -121,16 +120,12 @@
 
 ## 五、引用
 
-如果使用本公开包，请引用：
+本公开包的实验、判定标准与结果来自以下前序预印本；使用本公开包时，请引用：
 
 ```text
-Yuelin Han. Measuring LLM Agent Defenses by Layer: Layer-Resolved Measurement
-and an Envelope-LLM-Agent Tri-Layer Framework. arXiv:2610.00392.
-```
+Yuelin Han. Measuring LLM Agent Defenses by Layer: GDA Measurement and an
+Envelope-Layer Attack-Defense Model. arXiv:2610.00392.
 
-相关前序预印本：
-
-```text
 Yuelin Han. The Envelope Layer: An Underestimated Surface of LLM Agent Defense.
 arXiv:2610.37415.
 
