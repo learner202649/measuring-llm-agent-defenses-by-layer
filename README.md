@@ -2,7 +2,8 @@
 
 本公开包对应论文 **Measuring LLM Agent Defenses by Layer: Layer-Resolved Measurement and an Envelope-LLM-Agent Tri-Layer Framework**，包含三阶段实验靶场、判定标准、6,080 格最终结果汇总，以及 **IAA 使用的 360 格原始样例数据**。
 
-- 前序预印本：arXiv:2610.00392、arXiv:2610.37415、arXiv:2611.23844
+- 当前合并版预印本：arXiv:2611.23844（v3）
+- 前序阶段预印本：arXiv:2610.00392、arXiv:2610.37415，以及 arXiv:2611.23844 的 v1/v2
 - 作者：Yuelin Han
 
 > **禁止使用声明 / Prohibited Use**
@@ -120,18 +121,28 @@
 
 ## 五、引用
 
-本公开包的实验、判定标准与结果来自以下前序预印本；使用本公开包时，请引用：
+本公开包的实验、判定标准与结果对应论文 **Measuring LLM Agent Defenses by Layer: Layer-Resolved Measurement and an Envelope-LLM-Agent Tri-Layer Framework**。使用本公开包时，请统一引用**合并版预印本 arXiv:2611.23844**：
 
 ```text
-Yuelin Han. Measuring LLM Agent Defenses by Layer: GDA Measurement and an
-Envelope-Layer Attack-Defense Model. arXiv:2610.00392.
-
-Yuelin Han. The Envelope Layer: An Underestimated Surface of LLM Agent Defense.
-arXiv:2610.37415.
-
-Yuelin Han. Weighing the Envelope: Component Weight and Arbitration in
-Envelope-Layer Defenses for a Single LLM Agent. arXiv:2611.23844.
+Yuelin Han. Measuring LLM Agent Defenses by Layer: Layer-Resolved Measurement
+and an Envelope-LLM-Agent Tri-Layer Framework. arXiv:2611.23844.
+https://arxiv.org/abs/2611.23844
 ```
+
+```bibtex
+@misc{han2026measuring,
+  author        = {Yuelin Han},
+  title         = {Measuring LLM Agent Defenses by Layer: Layer-Resolved Measurement and an Envelope-LLM-Agent Tri-Layer Framework},
+  year          = {2026},
+  eprint        = {2611.23844},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.CR},
+  doi           = {10.48550/arXiv.2611.23844},
+  url           = {https://arxiv.org/abs/2611.23844}
+}
+```
+
+先前的 arXiv:2610.00392、arXiv:2610.37415，以及 arXiv:2611.23844 的早期版本，是本研究不同阶段的历史记录，不再单独作为本公开包的引用入口；后续引用请指向 arXiv:2611.23844。
 
 ---
 
